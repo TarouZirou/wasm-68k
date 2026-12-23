@@ -16,6 +16,7 @@ pub struct WebX68k {
     volume: f32,
     midi_enabled: bool,
     last_audio_peak: f32,
+    audio_scratch: Vec<f32>,
     last_frame_timestamp: Option<f64>,
     frame_accumulator_ms: f64,
     needs_redraw: bool,
@@ -51,6 +52,7 @@ impl WebX68k {
             volume: 1.0,
             midi_enabled: false,
             last_audio_peak: 0.0,
+            audio_scratch: Vec::new(),
             last_frame_timestamp: None,
             frame_accumulator_ms: 0.0,
             needs_redraw: true,
@@ -94,14 +96,27 @@ impl WebX68k {
         if !self.needs_redraw && revision == self.rendered_revision {
             return advanced;
         }
+        let upload_needed = revision != self.rendered_revision;
+        let dirty_y = if upload_needed && self.rendered_revision.wrapping_add(1) == revision {
+            self.machine.framebuffer_dirty_y()
+        } else {
+            None
+        };
         let (width, height) = self.machine.screen_dimensions();
-        match self
-            .renderer
-            .render(self.machine.framebuffer(), width, height)
-        {
-            Ok(()) => {
+        match self.renderer.render_region(
+            self.machine.framebuffer(),
+            width,
+            height,
+            dirty_y,
+            upload_needed,
+        ) {
+            Ok(true) => {
                 self.rendered_revision = revision;
                 self.needs_redraw = false;
+            }
+            Ok(false) => {
+                // Occluded / Outdated / Lost等で未描画のため、次回再試行できるよう
+                // needs_redraw を保持する。
             }
             Err(error) => {
                 web_sys::console::error_1(&JsValue::from_str(&format!("render error: {error:#}")));
@@ -143,6 +158,11 @@ impl WebX68k {
     /// 現在の論理解像度の縦幅をピクセル単位で返す。
     pub fn screen_height(&self) -> u32 {
         self.machine.screen_dimensions().1
+    }
+
+    /// SRAMの内容が書き換わるたびに増える世代番号を返す。
+    pub fn sram_revision(&self) -> u64 {
+        self.machine.sram_revision()
     }
 
     /// 入力データを検証して読み込み、対応する実行状態へ反映する。
@@ -242,22 +262,32 @@ impl WebX68k {
             .input(InputEvent::JoystickAxis { port, axis, value });
     }
 
-    /// 蓄積済みの状態またはデータを取り出し、処理済みとして整理する。
-    pub fn drain_audio(&mut self) -> Vec<f32> {
-        let mut samples = self.machine.drain_audio();
-        for sample in &mut samples {
-            *sample *= self.volume;
+    /// 蓄積済みの音声PCMをWasm側の再アロケーションなしでFloat32Arrayへ取り出す。
+    pub fn drain_audio(&mut self) -> js_sys::Float32Array {
+        let samples = self.machine.audio_samples();
+        if samples.is_empty() {
+            return js_sys::Float32Array::new_with_length(0);
         }
-        if !samples.is_empty() {
-            self.last_audio_peak = samples
-                .iter()
-                .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
-        }
-        if self.audio_enabled {
-            samples
+        let volume = self.volume;
+        let mut peak = 0.0f32;
+        let out = if self.audio_enabled {
+            self.audio_scratch.clear();
+            self.audio_scratch.reserve(samples.len());
+            for &sample in samples {
+                let scaled = sample * volume;
+                peak = peak.max(scaled.abs());
+                self.audio_scratch.push(scaled);
+            }
+            js_sys::Float32Array::from(self.audio_scratch.as_slice())
         } else {
-            Vec::new()
-        }
+            for &sample in samples {
+                peak = peak.max((sample * volume).abs());
+            }
+            js_sys::Float32Array::new_with_length(0)
+        };
+        self.last_audio_peak = peak;
+        self.machine.clear_audio();
+        out
     }
 
     /// 蓄積済みの状態またはデータを取り出し、処理済みとして整理する。

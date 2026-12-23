@@ -9,7 +9,9 @@ use sha2::{Digest, Sha256};
 
 use crate::color;
 use crate::devices::audio::AudioSystem;
-use crate::devices::crtc::{Crtc, Signal};
+use crate::devices::crtc::{
+    Crtc, SIGNAL_FRAME_BOUNDARY, SIGNAL_HSYNC, SIGNAL_RASTER, SIGNAL_VDISP_END, SIGNAL_VDISP_START,
+};
 use crate::devices::dma::{Dma, Transfer, TransferWidth};
 use crate::devices::fdc::Fdc;
 use crate::devices::gvram::GraphicVram;
@@ -57,9 +59,13 @@ const CGROM_SIZE: u32 = 0x0c_0000;
 const TVRAM_SIZE: usize = 0x08_0000;
 const SRAM_SIZE: usize = 0x4000;
 
-/// 表示無効期間用の黒いGRBiフレームバッファを指定解像度で生成する。
+/// 表示無効期間用の黒いGRBiフレームバッファを既定解像度で生成する。
 fn blank_scanout() -> Vec<u16> {
-    vec![0; (MAX_SCREEN_WIDTH * MAX_SCREEN_HEIGHT) as usize]
+    vec![0; 768 * 512]
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,6 +170,27 @@ pub(crate) struct Bus {
     /// deserialize直後など、可視領域の途中から始まった不完全なframeを公開しない。
     #[serde(skip, default)]
     scanout_started: bool,
+    /// 前回クリーン描画以降にVRAM/CRTC/Video/Spriteが変更されたか。
+    #[serde(skip, default = "default_true")]
+    video_dirty_since_clean: bool,
+    /// 現在走査中の可視期間内に映像レジスタ・VRAM変更があったか。
+    #[serde(skip, default)]
+    video_dirty_this_frame: bool,
+    /// `scanout_frame` がフレーム全体を通じて変更なしで描かれた確定フレームか。
+    #[serde(skip, default)]
+    scanout_clean_frame: bool,
+    /// 静止フレームの走査線再描画を省略中か。
+    #[serde(skip, default)]
+    skip_scanout_render: bool,
+    /// IRQ優先度キャッシュの再計算が必要か。
+    #[serde(skip, default = "default_true")]
+    irq_dirty: bool,
+    /// キャッシュ済みの最優先割り込みレベル。
+    #[serde(skip, default)]
+    cached_irq: u8,
+    /// SRAMへ書き込みが行われるたびに増える世代番号。
+    #[serde(skip, default)]
+    sram_revision: u64,
     accumulated_wait: u32,
     first_fault_address: Option<u32>,
     last_fault_address: Option<u32>,
@@ -200,6 +227,13 @@ impl Bus {
             scanout_height: 512,
             frame_boundary_pending: false,
             scanout_started: false,
+            video_dirty_since_clean: true,
+            video_dirty_this_frame: false,
+            scanout_clean_frame: false,
+            skip_scanout_render: false,
+            irq_dirty: true,
+            cached_irq: 0,
+            sram_revision: 0,
             accumulated_wait: 0,
             first_fault_address: None,
             last_fault_address: None,
@@ -221,6 +255,12 @@ impl Bus {
         self.scanout_height = 512;
         self.frame_boundary_pending = false;
         self.scanout_started = false;
+        self.video_dirty_since_clean = true;
+        self.video_dirty_this_frame = false;
+        self.scanout_clean_frame = false;
+        self.skip_scanout_render = false;
+        self.irq_dirty = true;
+        self.cached_irq = 0;
         self.accumulated_wait = 0;
         self.first_fault_address = None;
         self.last_fault_address = None;
@@ -244,6 +284,36 @@ impl Bus {
         self.last_fault_address = Some(address);
         self.fault_count = self.fault_count.wrapping_add(1);
         fault(address)
+    }
+
+    /// 映像関連のVRAMまたはレジスタ変更を通知し、静止フレーム省略を解除する。
+    #[inline]
+    fn mark_video_dirty(&mut self) {
+        self.video_dirty_since_clean = true;
+        self.video_dirty_this_frame = true;
+        self.scanout_clean_frame = false;
+        self.skip_scanout_render = false;
+    }
+
+    /// SRAMの内容が書き換わったことを世代番号へ反映する。
+    #[inline]
+    pub fn bump_sram_revision(&mut self) {
+        self.sram_revision = self.sram_revision.wrapping_add(1);
+    }
+
+    /// 現在のSRAM世代番号を返す。
+    #[inline]
+    pub fn sram_revision(&self) -> u64 {
+        self.sram_revision
+    }
+
+    /// キャッシュを利用して最優先割り込みレベルを返す。IOアクセスやtickで無効化される。
+    #[inline]
+    pub fn pending_irq_cached(&mut self) -> u8 {
+        if !self.irq_dirty {
+            return self.cached_irq;
+        }
+        self.pending_irq()
     }
 
     /// 現在CPUへ通知可能な最優先割り込みレベルを返す。
@@ -279,14 +349,18 @@ impl Bus {
         } else {
             0
         };
-        self.devices
+        let level = self
+            .devices
             .irq_level
             .max(mfp)
             .max(dma)
             .max(fdc)
             .max(hdc)
             .max(midi)
-            .max(scc)
+            .max(scc);
+        self.cached_irq = level;
+        self.irq_dirty = false;
+        level
     }
 
     /// FDCとHDDの現在の要求線からIOC入力信号のアクティブ状態を返す。
@@ -344,21 +418,24 @@ impl Bus {
             self.devices.mfp.raise(12);
         }
         self.devices.midi.tick(cycles, self.clock_hz);
-        for event in self.scheduler.advance(cycles) {
+        self.scheduler.advance_clock(cycles);
+        while let Some(event) = self.scheduler.pop_due_event() {
             match event {
                 // CPUは走査線開始時のraster IRQでsprite tableを書き換える。
                 // 有効表示が終わるHSYNC直前に画素を確定すれば、EB0808 bit 9が
                 // CPUアクセス側へ落ちている途中の状態を誤って表示しない。
                 Event::HorizontalSync => {
-                    for line in self
-                        .devices
-                        .crtc
-                        .visible_output_lines()
-                        .into_iter()
-                        .flatten()
-                    {
-                        if self.scanout_started && line < self.scanout_height {
-                            self.render_scanout_line(line);
+                    if self.scanout_started && !self.skip_scanout_render {
+                        for line in self
+                            .devices
+                            .crtc
+                            .visible_output_lines()
+                            .into_iter()
+                            .flatten()
+                        {
+                            if line < self.scanout_height {
+                                self.render_scanout_line(line);
+                            }
                         }
                     }
                 }
@@ -366,74 +443,93 @@ impl Bus {
                     let signals = self.devices.crtc.next_scanline();
                     if self.devices.crtc.at_visible_start() {
                         let (width, height) = self.screen_dimensions();
-                        self.scanout_width = width.clamp(1, MAX_SCREEN_WIDTH);
-                        self.scanout_height = height.clamp(1, MAX_SCREEN_HEIGHT);
-                        self.scanout_frame[..(self.scanout_width * self.scanout_height) as usize]
-                            .fill(0);
+                        let width = width.clamp(1, MAX_SCREEN_WIDTH);
+                        let height = height.clamp(1, MAX_SCREEN_HEIGHT);
+                        let needed = (width * height) as usize;
+                        if self.scanout_clean_frame
+                            && !self.video_dirty_since_clean
+                            && (width, height) == (self.scanout_width, self.scanout_height)
+                            && self.scanout_frame.len() >= needed
+                        {
+                            self.skip_scanout_render = true;
+                        } else {
+                            self.skip_scanout_render = false;
+                            self.video_dirty_this_frame = false;
+                            self.scanout_width = width;
+                            self.scanout_height = height;
+                            if self.scanout_frame.len() < needed {
+                                self.scanout_frame.resize(needed, 0);
+                            }
+                            self.scanout_frame[..needed].fill(0);
+                        }
                         self.scanout_started = true;
                     }
-                    for signal in signals {
-                        if signal == Signal::FrameBoundary {
-                            if self.scanout_started {
-                                self.frame_boundary_pending = true;
-                                self.scanout_started = false;
-                            }
-                            continue;
+                    if signals & SIGNAL_HSYNC != 0 {
+                        self.devices.mfp.raise(0);
+                    }
+                    if signals & SIGNAL_RASTER != 0 {
+                        self.devices.mfp.raise(1);
+                    }
+                    if signals & SIGNAL_VDISP_START != 0 {
+                        // GPIP4はV-DISPのedge入力。AERと逆側のedgeまで
+                        // source 9へ送ると、VBlank更新が可視領域でも再実行される。
+                        if self.devices.mfp.gpip_rising_edge(0x10) {
+                            self.devices.mfp.timer_a_event();
+                            self.devices.mfp.raise(9);
                         }
-                        let vertical_edge = match signal {
-                            Signal::VerticalDisplayStart => Some(true),
-                            Signal::VerticalDisplayEnd => Some(false),
-                            _ => None,
-                        };
-                        if let Some(rising) = vertical_edge {
-                            // GPIP4はV-DISPのedge入力。AERと逆側のedgeまで
-                            // source 9へ送ると、VBlank更新が可視領域でも再実行される。
-                            if self.devices.mfp.gpip_rising_edge(0x10) == rising {
-                                self.devices.mfp.timer_a_event();
-                                self.devices.mfp.raise(9);
+                    }
+                    if signals & SIGNAL_VDISP_END != 0 && !self.devices.mfp.gpip_rising_edge(0x10) {
+                        self.devices.mfp.timer_a_event();
+                        self.devices.mfp.raise(9);
+                    }
+                    if signals & SIGNAL_FRAME_BOUNDARY != 0 && self.scanout_started {
+                        self.frame_boundary_pending = true;
+                        self.scanout_started = false;
+                        if !self.skip_scanout_render {
+                            if !self.video_dirty_this_frame {
+                                self.scanout_clean_frame = true;
+                                self.video_dirty_since_clean = false;
+                            } else {
+                                self.scanout_clean_frame = false;
+                                self.video_dirty_since_clean = true;
                             }
-                            continue;
                         }
-                        self.devices.mfp.raise(match signal {
-                            Signal::HorizontalSync => 0,
-                            Signal::Raster => 1,
-                            Signal::VerticalDisplayStart | Signal::VerticalDisplayEnd => {
-                                unreachable!()
-                            }
-                            Signal::FrameBoundary => unreachable!(),
-                        });
                     }
                 }
             }
         }
-        let budget = (cycles / 4).clamp(1, 4096);
-        for _ in 0..budget {
-            let mut progressed = false;
-            for channel in 0..4 {
-                if let Some(transfer) = self.devices.dma.next_transfer(channel) {
-                    // HD63450は周辺機器のDREQがassertされるまで外部要求転送を
-                    // 開始しない。IPLはDMACをFDCコマンドより先にstartするため、
-                    // ここを無条件に進めると空FIFOでTerminal Countへ到達してしまう。
-                    if !self.dma_transfer_ready(transfer) {
-                        continue;
+        if self.devices.dma.has_active_transfer() {
+            let budget = (cycles / 4).clamp(1, 4096);
+            for _ in 0..budget {
+                let mut progressed = false;
+                for channel in 0..4 {
+                    if let Some(transfer) = self.devices.dma.next_transfer(channel) {
+                        // HD63450は周辺機器のDREQがassertされるまで外部要求転送を
+                        // 開始しない。IPLはDMACをFDCコマンドより先にstartするため、
+                        // ここを無条件に進めると空FIFOでTerminal Countへ到達してしまう。
+                        if !self.dma_transfer_ready(transfer) {
+                            continue;
+                        }
+                        let success = self.execute_dma_transfer(transfer);
+                        let terminal_count = self.devices.dma.complete(transfer, success);
+                        if terminal_count
+                            && success
+                            && (transfer.source == FDC_BASE + 3
+                                || transfer.destination == FDC_BASE + 3)
+                        {
+                            self.devices.fdc.terminal_count();
+                            self.refresh_ioc_requests();
+                        }
+                        self.service_dma_chain(channel);
+                        progressed = true;
                     }
-                    let success = self.execute_dma_transfer(transfer);
-                    let terminal_count = self.devices.dma.complete(transfer, success);
-                    if terminal_count
-                        && success
-                        && (transfer.source == FDC_BASE + 3 || transfer.destination == FDC_BASE + 3)
-                    {
-                        self.devices.fdc.terminal_count();
-                        self.refresh_ioc_requests();
-                    }
-                    self.service_dma_chain(channel);
-                    progressed = true;
+                }
+                if !progressed {
+                    break;
                 }
             }
-            if !progressed {
-                break;
-            }
         }
+        self.irq_dirty = true;
     }
 
     /// DMAチャネルが要求を受けて1単位転送できる状態かを返す。
@@ -455,6 +551,7 @@ impl Bus {
 
     /// ホスト入力を機種固有のキーボード・マウス・PPI経路へ配送する。
     pub fn input(&mut self, event: InputEvent) {
+        self.irq_dirty = true;
         match event {
             InputEvent::Key { scancode, pressed } => {
                 if self.devices.system.keyboard_enabled() {
@@ -487,6 +584,7 @@ impl Bus {
             self.refresh_ioc_requests();
             self.devices.fdc.notify_media_change(number);
             self.refresh_ioc_requests();
+            self.irq_dirty = true;
         }
     }
 
@@ -506,129 +604,74 @@ impl Bus {
 
     /// CRTCが確定した最新のscanoutをMachine側へ渡す。hostの固定60Hzとは
     /// 独立しており、映像frameが未完成なら前回のframebufferを保持する。
-    pub fn take_scanout(&mut self, frame: &mut [u16]) -> Option<(u32, u32, bool)> {
+    /// 戻り値の3要素目は変更があったY行範囲 `[y_min, y_max]`（無変化なら `None`）。
+    pub fn take_scanout(
+        &mut self,
+        frame: &mut Vec<u16>,
+        current_dims: (u32, u32),
+    ) -> Option<(u32, u32, Option<(u32, u32)>)> {
         if !std::mem::take(&mut self.frame_boundary_pending) {
             return None;
         }
-        let length = (self.scanout_width * self.scanout_height) as usize;
-        let changed = frame[..length] != self.scanout_frame[..length];
-        if changed {
-            frame[..length].copy_from_slice(&self.scanout_frame[..length]);
+        let width = self.scanout_width;
+        let height = self.scanout_height;
+        let length = (width * height) as usize;
+        if self.skip_scanout_render && current_dims == (width, height) && frame.len() >= length {
+            return Some((width, height, None));
         }
-        Some((self.scanout_width, self.scanout_height, changed))
+        let dims_changed = current_dims != (width, height) || frame.len() < length;
+        if frame.len() < length {
+            frame.resize(length, 0);
+        }
+        if dims_changed {
+            frame[..length].copy_from_slice(&self.scanout_frame[..length]);
+            return Some((width, height, Some((0, height.saturating_sub(1)))));
+        }
+        let w = width as usize;
+        let mut y_min = u32::MAX;
+        let mut y_max = 0u32;
+        for y in 0..height {
+            let start = (y as usize) * w;
+            let end = start + w;
+            let src = &self.scanout_frame[start..end];
+            let dst = &mut frame[start..end];
+            if dst != src {
+                dst.copy_from_slice(src);
+                y_min = y_min.min(y);
+                y_max = y;
+            }
+        }
+        let dirty = (y_min <= y_max).then_some((y_min, y_max));
+        Some((width, height, dirty))
     }
 
     /// 現在の映像状態を出力先へ描画し、表示に必要な変換を適用する。
     fn render_scanout_line(&mut self, y: u32) {
         let width = self.scanout_width;
-        let mut line = [0u16; MAX_SCREEN_WIDTH as usize];
-        self.render_line(&mut line[..width as usize], width, y);
         let start = (y * width) as usize;
-        self.scanout_frame[start..start + width as usize].copy_from_slice(&line[..width as usize]);
+        let end = start + width as usize;
+        render_line_parts(
+            &self.devices,
+            &self.gvram,
+            &self.tvram,
+            &self.sprite_ram,
+            &mut self.scanout_frame[start..end],
+            width,
+            y,
+        );
     }
 
     /// 現在の映像状態を出力先へ描画し、表示に必要な変換を適用する。
     fn render_line(&self, line: &mut [u16], width: u32, y: u32) {
-        let (text_scroll_x, text_scroll_y) = self.devices.crtc.text_scroll();
-        let scrolls = self.devices.crtc.graphic_scrolls();
-        let graphics_enabled = self.devices.video.graphics_enabled();
-        let text_enabled = self.devices.video.text_enabled();
-        let sprites_enabled = self.devices.video.sprites_enabled();
-        let special_priority_enabled = self.devices.video.special_priority_enabled();
-        let half_transparency_enabled = self.devices.video.half_transparency_enabled();
-        let graphic_priority = self.devices.video.layer_priority(0);
-        let text_priority = self.devices.video.layer_priority(1);
-        let sprite_priority = self.devices.video.layer_priority(2);
-        let backdrop = self.devices.video.backdrop_colour();
-        let mut sprite_line = [0u32; MAX_SCREEN_WIDTH as usize];
-        if sprites_enabled {
-            self.sprite_ram.render_scanline(
-                &self.devices.video,
-                width,
-                y,
-                &mut sprite_line[..width as usize],
-            );
-        }
-        for x in 0..width {
-            let pixel = x as usize;
-            let graphic = graphics_enabled
-                .then(|| {
-                    self.devices
-                        .video
-                        .graphic_pixel_with_attributes(&self.gvram, scrolls, x, y)
-                })
-                .flatten();
-            let text = if text_enabled {
-                let text_x = (x + u32::from(text_scroll_x)) & 1023;
-                let text_y = (y + u32::from(text_scroll_y)) & 1023;
-                let byte_in_line = (text_y as usize * 128) + text_x as usize / 8;
-                let bit = 7 - (text_x as usize & 7);
-                let mut text_color = 0u8;
-                for plane in 0..4 {
-                    let index = plane * 0x20_000 + byte_in_line;
-                    if index < self.tvram.len() {
-                        text_color |= ((self.tvram[index] >> bit) & 1) << plane;
-                    }
-                }
-                (text_color != 0).then(|| self.devices.video.text_colour(text_color))
-            } else {
-                None
-            };
-            let sprite = (sprites_enabled && sprite_line[pixel] & 0x1_0000 != 0)
-                .then_some(sprite_line[pixel] as u16);
-            // priority値は0が最前面、2/3が最背面。同値時は
-            // graphics < sprite/BG < text の順で前面になる。
-            // 最大3層をpixelごとにsortせず、前面2層だけを直接選ぶ。
-            let mut front: Option<(u8, u8, u16, bool, bool)> = None;
-            let mut behind: Option<(u8, u8, u16, bool, bool)> = None;
-            let mut add_layer = |layer: (u8, u8, u16, bool, bool)| {
-                let in_front_of =
-                    |left: &(u8, u8, u16, bool, bool), right: &(u8, u8, u16, bool, bool)| {
-                        left.0 < right.0 || left.0 == right.0 && left.1 > right.1
-                    };
-                if front
-                    .as_ref()
-                    .is_none_or(|current| in_front_of(&layer, current))
-                {
-                    behind = front;
-                    front = Some(layer);
-                } else if behind
-                    .as_ref()
-                    .is_none_or(|current| in_front_of(&layer, current))
-                {
-                    behind = Some(layer);
-                }
-            };
-            if let Some((value, special)) = graphic {
-                let priority = if special && special_priority_enabled {
-                    0
-                } else {
-                    graphic_priority
-                };
-                let tie = if special && special_priority_enabled {
-                    3
-                } else {
-                    0
-                };
-                add_layer((priority, tie, value, true, special));
-            }
-            if let Some(value) = sprite {
-                add_layer((sprite_priority, 1, value, false, false));
-            }
-            if let Some(value) = text {
-                add_layer((text_priority, 2, value, false, false));
-            }
-            line[pixel] = match (front, behind) {
-                (Some(front), Some(behind)) if half_transparency_enabled && front.3 && front.4 => {
-                    color::blend_half(front.2, behind.2)
-                }
-                (Some(front), None) if half_transparency_enabled && front.3 && front.4 => {
-                    color::blend_half(front.2, backdrop)
-                }
-                (Some(front), _) => front.2,
-                (None, _) => backdrop,
-            };
-        }
+        render_line_parts(
+            &self.devices,
+            &self.gvram,
+            &self.tvram,
+            &self.sprite_ram,
+            line,
+            width,
+            y,
+        );
     }
 
     /// 経過CPUクロックに対応するPCMを音声出力キューへ生成する。
@@ -860,6 +903,10 @@ impl Bus {
                 return false;
             }
         }
+        self.devices.video.rebuild_palette_cache();
+        self.mark_video_dirty();
+        self.irq_dirty = true;
+        self.sram_revision = current.sram_revision.wrapping_add(1);
         true
     }
 
@@ -950,20 +997,27 @@ impl Bus {
             self.devices
                 .crtc
                 .write_tvram(address - TVRAM_BASE, value, &mut self.tvram);
+            self.mark_video_dirty();
             return true;
         }
         if (SPRITE_BASE..SPRITE_BASE + 0x1_0000).contains(&address) {
             self.sprite_ram.write(address - SPRITE_BASE, value);
+            self.mark_video_dirty();
             return true;
         }
         if (GVRAM_BASE..GVRAM_BASE + 0x20_0000).contains(&address) {
             self.gvram
                 .write(address - GVRAM_BASE, value, self.devices.crtc.memory_mode());
+            self.mark_video_dirty();
             return true;
         }
         if address >= SRAM_BASE && address < SRAM_BASE + SRAM_SIZE as u32 {
             if self.sram_write_enabled {
-                self.sram[(address - SRAM_BASE) as usize] = value;
+                let idx = (address - SRAM_BASE) as usize;
+                if self.sram[idx] != value {
+                    self.sram[idx] = value;
+                    self.sram_revision = self.sram_revision.wrapping_add(1);
+                }
             }
             return true;
         }
@@ -998,7 +1052,7 @@ impl Bus {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     /// アドレスが高速直接RAM経路を安全に利用できる場合の添字を返す。
     fn direct_ram_index(&self, address: u32, size: usize, read: bool) -> Option<usize> {
         // CPUのword/longアクセスでbyte単位のmap判定を繰り返さないためのRAM専用
@@ -1017,14 +1071,40 @@ impl Bus {
             .map(|_| start)
     }
 
-    #[inline]
+    #[inline(always)]
+    /// アドレスがIPL ROMへの高速直接読出し経路を利用できる場合の添字を返す。
+    fn direct_ipl_index(&self, address: u32, size: usize) -> Option<usize> {
+        let ipl_len = self.ipl.len();
+        if ipl_len == 0 {
+            return None;
+        }
+        let address = self.mask_address(address);
+        let ipl_base = 0x0100_0000u32.saturating_sub(ipl_len as u32);
+        let offset = address.checked_sub(ipl_base)? as usize;
+        offset
+            .checked_add(size)
+            .filter(|&end| end <= ipl_len)
+            .map(|_| offset)
+    }
+
+    #[inline(always)]
     /// 直接RAMアクセスで省略したバスウェイトをまとめてCPUへ反映する。
-    fn record_ram_waits(&mut self, address: u32, size: usize) {
+    fn record_ram_waits(&mut self, size: usize) {
         // 68030だけは高速経路でもbyte laneごとのwaitを通常経路と同数だけ加える。
-        if self.model == MachineModel::X68030 {
-            for offset in 0..size {
-                self.record_memory_wait(address.wrapping_add(offset as u32));
-            }
+        if self.model == MachineModel::X68030 && self.devices.system.has_memory_wait() {
+            self.accumulated_wait = self
+                .accumulated_wait
+                .saturating_add(self.devices.system.memory_wait(false) * size as u32);
+        }
+    }
+
+    #[inline(always)]
+    /// 直接ROMアクセスで省略したバスウェイトをまとめてCPUへ反映する。
+    fn record_rom_waits(&mut self, size: usize) {
+        if self.model == MachineModel::X68030 && self.devices.system.has_memory_wait() {
+            self.accumulated_wait = self
+                .accumulated_wait
+                .saturating_add(self.devices.system.memory_wait(true) * size as u32);
         }
     }
 
@@ -1040,8 +1120,9 @@ impl Bus {
     }
 
     /// メモリアクセスのウェイトクロックをCPU実行時間へ加算する。
+    #[inline]
     fn record_memory_wait(&mut self, address: u32) {
-        if self.model != MachineModel::X68030 {
+        if self.model != MachineModel::X68030 || !self.devices.system.has_memory_wait() {
             return;
         }
         let reset_rom = self.reset_overlay && address < 8 && !self.ipl.is_empty();
@@ -1070,6 +1151,7 @@ impl Bus {
 
     /// 対象のメモリまたはレジスタを読み取り、現在値を呼び出し側へ返す。
     fn read_io(&mut self, address: u32) -> Option<u8> {
+        self.irq_dirty = true;
         if let Some((offset, spc)) = self.hdc_register_offset(address) {
             return Some(if spc {
                 self.devices.hdc.read_spc(offset, &self.media)
@@ -1153,6 +1235,7 @@ impl Bus {
 
     /// `write_io` の条件が現在成立しているかを、副作用なく判定して返す。
     fn write_io(&mut self, address: u32, value: u8) -> bool {
+        self.irq_dirty = true;
         if (YM_BASE..=YM_BASE + 0x1fff).contains(&address) {
             let irq_was_asserted = self.devices.audio.ym_irq_asserted();
             self.devices.audio.write_ym(address - YM_BASE, value);
@@ -1198,10 +1281,12 @@ impl Bus {
                     self.devices.crtc.v_total(),
                     self.devices.crtc.high_resolution(),
                 );
+                self.mark_video_dirty();
                 return true;
             }
             VIDEO_BASE..=0xe8_3fff => {
                 self.devices.video.write(address - VIDEO_BASE, value);
+                self.mark_video_dirty();
                 return true;
             }
             DMA_BASE..=0xe8_5fff => {
@@ -1319,15 +1404,29 @@ impl AddressBus for Bus {
     }
 
     /// 対象のメモリまたはレジスタを読み取り、現在値を呼び出し側へ返す。
+    #[inline]
     fn read_byte(&mut self, address: u32) -> u8 {
+        if let Some(index) = self.direct_ram_index(address, 1, true) {
+            self.record_ram_waits(1);
+            return self.ram[index];
+        }
+        if let Some(index) = self.direct_ipl_index(address, 1) {
+            self.record_rom_waits(1);
+            return self.ipl[index];
+        }
         self.read_mapped(address).unwrap_or(0xff)
     }
 
     /// 対象のメモリまたはレジスタを読み取り、現在値を呼び出し側へ返す。
+    #[inline]
     fn read_word(&mut self, address: u32) -> u16 {
         if let Some(index) = self.direct_ram_index(address, 2, true) {
-            self.record_ram_waits(address, 2);
+            self.record_ram_waits(2);
             return u16::from_be_bytes([self.ram[index], self.ram[index + 1]]);
+        }
+        if let Some(index) = self.direct_ipl_index(address, 2) {
+            self.record_rom_waits(2);
+            return u16::from_be_bytes([self.ipl[index], self.ipl[index + 1]]);
         }
         u16::from_be_bytes([
             self.read_byte(address),
@@ -1336,13 +1435,22 @@ impl AddressBus for Bus {
     }
 
     /// 対象のメモリまたはレジスタを読み取り、現在値を呼び出し側へ返す。
+    #[inline]
     fn read_long(&mut self, address: u32) -> u32 {
         if let Some(index) = self.direct_ram_index(address, 4, true) {
-            self.record_ram_waits(address, 4);
+            self.record_ram_waits(4);
             return u32::from_be_bytes(
                 self.ram[index..index + 4]
                     .try_into()
                     .expect("four-byte direct RAM window"),
+            );
+        }
+        if let Some(index) = self.direct_ipl_index(address, 4) {
+            self.record_rom_waits(4);
+            return u32::from_be_bytes(
+                self.ipl[index..index + 4]
+                    .try_into()
+                    .expect("four-byte direct IPL window"),
             );
         }
         u32::from_be_bytes([
@@ -1354,14 +1462,21 @@ impl AddressBus for Bus {
     }
 
     /// 対象のメモリまたはレジスタへ値を書き込み、必要な副作用を反映する。
+    #[inline]
     fn write_byte(&mut self, address: u32, value: u8) {
+        if let Some(index) = self.direct_ram_index(address, 1, false) {
+            self.record_ram_waits(1);
+            self.ram[index] = value;
+            return;
+        }
         self.write_mapped(address, value);
     }
 
     /// 対象のメモリまたはレジスタへ値を書き込み、必要な副作用を反映する。
+    #[inline]
     fn write_word(&mut self, address: u32, value: u16) {
         if let Some(index) = self.direct_ram_index(address, 2, false) {
-            self.record_ram_waits(address, 2);
+            self.record_ram_waits(2);
             self.ram[index..index + 2].copy_from_slice(&value.to_be_bytes());
             return;
         }
@@ -1371,9 +1486,10 @@ impl AddressBus for Bus {
     }
 
     /// 対象のメモリまたはレジスタへ値を書き込み、必要な副作用を反映する。
+    #[inline]
     fn write_long(&mut self, address: u32, value: u32) {
         if let Some(index) = self.direct_ram_index(address, 4, false) {
-            self.record_ram_waits(address, 4);
+            self.record_ram_waits(4);
             self.ram[index..index + 4].copy_from_slice(&value.to_be_bytes());
             return;
         }
@@ -1383,7 +1499,16 @@ impl AddressBus for Bus {
     }
 
     /// 例外化せずバスを読み、成功値または詳細なバス障害を返す。
+    #[inline]
     fn try_read_byte(&mut self, address: u32) -> Result<u8, BusFault> {
+        if let Some(index) = self.direct_ram_index(address, 1, true) {
+            self.record_ram_waits(1);
+            return Ok(self.ram[index]);
+        }
+        if let Some(index) = self.direct_ipl_index(address, 1) {
+            self.record_rom_waits(1);
+            return Ok(self.ipl[index]);
+        }
         match self.read_mapped(address) {
             Some(value) => Ok(value),
             None => Err(self.record_bus_fault(address)),
@@ -1391,10 +1516,15 @@ impl AddressBus for Bus {
     }
 
     /// 例外化せずバスを読み、成功値または詳細なバス障害を返す。
+    #[inline]
     fn try_read_word(&mut self, address: u32) -> Result<u16, BusFault> {
         if let Some(index) = self.direct_ram_index(address, 2, true) {
-            self.record_ram_waits(address, 2);
+            self.record_ram_waits(2);
             return Ok(u16::from_be_bytes([self.ram[index], self.ram[index + 1]]));
+        }
+        if let Some(index) = self.direct_ipl_index(address, 2) {
+            self.record_rom_waits(2);
+            return Ok(u16::from_be_bytes([self.ipl[index], self.ipl[index + 1]]));
         }
         Ok(u16::from_be_bytes([
             self.try_read_byte(address)?,
@@ -1403,13 +1533,22 @@ impl AddressBus for Bus {
     }
 
     /// 例外化せずバスを読み、成功値または詳細なバス障害を返す。
+    #[inline]
     fn try_read_long(&mut self, address: u32) -> Result<u32, BusFault> {
         if let Some(index) = self.direct_ram_index(address, 4, true) {
-            self.record_ram_waits(address, 4);
+            self.record_ram_waits(4);
             return Ok(u32::from_be_bytes(
                 self.ram[index..index + 4]
                     .try_into()
                     .expect("four-byte direct RAM window"),
+            ));
+        }
+        if let Some(index) = self.direct_ipl_index(address, 4) {
+            self.record_rom_waits(4);
+            return Ok(u32::from_be_bytes(
+                self.ipl[index..index + 4]
+                    .try_into()
+                    .expect("four-byte direct IPL window"),
             ));
         }
         Ok(u32::from_be_bytes([
@@ -1421,7 +1560,13 @@ impl AddressBus for Bus {
     }
 
     /// 例外化せずバスへ書き、失敗時は詳細なバス障害を返す。
+    #[inline]
     fn try_write_byte(&mut self, address: u32, value: u8) -> Result<(), BusFault> {
+        if let Some(index) = self.direct_ram_index(address, 1, false) {
+            self.record_ram_waits(1);
+            self.ram[index] = value;
+            return Ok(());
+        }
         if self.write_mapped(address, value) {
             Ok(())
         } else {
@@ -1430,9 +1575,10 @@ impl AddressBus for Bus {
     }
 
     /// 例外化せずバスへ書き、失敗時は詳細なバス障害を返す。
+    #[inline]
     fn try_write_word(&mut self, address: u32, value: u16) -> Result<(), BusFault> {
         if let Some(index) = self.direct_ram_index(address, 2, false) {
-            self.record_ram_waits(address, 2);
+            self.record_ram_waits(2);
             self.ram[index..index + 2].copy_from_slice(&value.to_be_bytes());
             return Ok(());
         }
@@ -1442,9 +1588,10 @@ impl AddressBus for Bus {
     }
 
     /// 例外化せずバスへ書き、失敗時は詳細なバス障害を返す。
+    #[inline]
     fn try_write_long(&mut self, address: u32, value: u32) -> Result<(), BusFault> {
         if let Some(index) = self.direct_ram_index(address, 4, false) {
-            self.record_ram_waits(address, 4);
+            self.record_ram_waits(4);
             self.ram[index..index + 4].copy_from_slice(&value.to_be_bytes());
             return Ok(());
         }
@@ -1454,8 +1601,19 @@ impl AddressBus for Bus {
         Ok(())
     }
 
+    #[inline]
+    fn read_immediate_word(&mut self, address: u32) -> u16 {
+        self.read_word(address)
+    }
+
+    #[inline]
+    fn read_immediate_long(&mut self, address: u32) -> u32 {
+        self.read_long(address)
+    }
+
     /// CPUの割り込み応答を最優先デバイスへ配送し、返されたベクタ番号を返す。
     fn interrupt_acknowledge(&mut self, level: u8) -> u32 {
+        self.irq_dirty = true;
         if level == 6
             && let Some(vector) = self.devices.mfp.acknowledge()
         {
@@ -1512,6 +1670,215 @@ impl AddressBus for Bus {
         let reset_overlay = self.reset_overlay;
         self.reset();
         self.reset_overlay = reset_overlay;
+    }
+}
+
+/// テキストVRAMの1走査線を8ピクセル(1バイト)単位で出力ラインへ直接合成する。
+fn overlay_text_scanline(
+    tvram: &[u8],
+    text_palette: &[u16; 16],
+    text_scroll_x: u16,
+    text_scroll_y: u16,
+    y: u32,
+    line: &mut [u16],
+) {
+    if tvram.len() < TVRAM_SIZE {
+        return;
+    }
+    let text_y = ((y + u32::from(text_scroll_y)) & 1023) as usize;
+    let row_base = text_y * 128;
+    let p0 = &tvram[row_base..row_base + 128];
+    let p1 = &tvram[0x20_000 + row_base..0x20_000 + row_base + 128];
+    let p2 = &tvram[0x40_000 + row_base..0x40_000 + row_base + 128];
+    let p3 = &tvram[0x60_000 + row_base..0x60_000 + row_base + 128];
+    let scroll_x = usize::from(text_scroll_x) & 1023;
+    let width = line.len();
+    let mut x = 0usize;
+    while x < width {
+        let tx = (x + scroll_x) & 1023;
+        let bx = tx >> 3;
+        let bit_offset = tx & 7;
+        let span = (8 - bit_offset).min(width - x);
+        let b0 = p0[bx];
+        let b1 = p1[bx];
+        let b2 = p2[bx];
+        let b3 = p3[bx];
+        if (b0 | b1 | b2 | b3) == 0 {
+            x += span;
+            continue;
+        }
+        for i in 0..span {
+            let shift = 7 - (bit_offset + i);
+            let colour = ((b0 >> shift) & 1)
+                | (((b1 >> shift) & 1) << 1)
+                | (((b2 >> shift) & 1) << 2)
+                | (((b3 >> shift) & 1) << 3);
+            if colour != 0 {
+                line[x + i] = text_palette[usize::from(colour)];
+            }
+        }
+        x += span;
+    }
+}
+
+/// 1走査線分の各映像層を出力ラインへ直接合成する。
+fn render_line_parts(
+    devices: &Devices,
+    gvram: &GraphicVram,
+    tvram: &[u8],
+    sprite_ram: &SpriteBg,
+    line: &mut [u16],
+    width: u32,
+    y: u32,
+) {
+    let (text_scroll_x, text_scroll_y) = devices.crtc.text_scroll();
+    let scrolls = devices.crtc.graphic_scrolls();
+    let graphics_enabled = devices.video.graphics_enabled();
+    let text_enabled = devices.video.text_enabled();
+    let sprites_enabled = devices.video.sprites_enabled() && sprite_ram.display_enabled();
+    let special_priority_enabled = devices.video.special_priority_enabled();
+    let half_transparency_enabled = devices.video.half_transparency_enabled();
+    let graphic_priority = devices.video.layer_priority(0);
+    let text_priority = devices.video.layer_priority(1);
+    let sprite_priority = devices.video.layer_priority(2);
+    let backdrop = devices.video.backdrop_colour();
+
+    if !special_priority_enabled && !half_transparency_enabled {
+        // 特殊合成が無効な通常ケースでは、優先順位の低い層（背面）から高い層（前面）へ
+        // 走査線単位で直接上書き合成する。毎ピクセルの3層ソートを省ける。
+        line.fill(backdrop);
+        // rank = priority * 4 + (3 - tie): 値が大きいほど背面、小さいほど前面。
+        // 同優先度時は graphics(0) < sprite(1) < text(2) の順で前面になる。
+        let mut layers = [
+            (0u8, graphic_priority * 4 + 3, graphics_enabled),
+            (1u8, sprite_priority * 4 + 2, sprites_enabled),
+            (2u8, text_priority * 4 + 1, text_enabled),
+        ];
+        if layers[0].1 < layers[1].1 {
+            layers.swap(0, 1);
+        }
+        if layers[1].1 < layers[2].1 {
+            layers.swap(1, 2);
+        }
+        if layers[0].1 < layers[1].1 {
+            layers.swap(0, 1);
+        }
+        for (kind, _, enabled) in layers {
+            if !enabled {
+                continue;
+            }
+            match kind {
+                0 => devices
+                    .video
+                    .overlay_graphics_scanline(gvram, scrolls, y, line),
+                1 => {
+                    let mut sprite_line = [0u32; MAX_SCREEN_WIDTH as usize];
+                    let active_sprite = &mut sprite_line[..width as usize];
+                    sprite_ram.render_scanline(&devices.video, width, y, active_sprite);
+                    for (dst, &px) in line.iter_mut().zip(active_sprite.iter()) {
+                        if px & 0x1_0000 != 0 {
+                            *dst = px as u16;
+                        }
+                    }
+                }
+                _ => {
+                    let text_pal = devices.video.text_palette_16();
+                    overlay_text_scanline(tvram, &text_pal, text_scroll_x, text_scroll_y, y, line);
+                }
+            }
+        }
+        return;
+    }
+
+    let mut sprite_line = [0u32; MAX_SCREEN_WIDTH as usize];
+    if sprites_enabled {
+        sprite_ram.render_scanline(
+            &devices.video,
+            width,
+            y,
+            &mut sprite_line[..width as usize],
+        );
+    }
+    let text_pal = if text_enabled {
+        devices.video.text_palette_16()
+    } else {
+        [0; 16]
+    };
+    let text_y = ((y + u32::from(text_scroll_y)) & 1023) as usize;
+    let text_row_base = text_y * 128;
+    let has_tvram = tvram.len() >= TVRAM_SIZE;
+    for x in 0..width {
+        let pixel = x as usize;
+        let graphic = graphics_enabled
+            .then(|| {
+                devices
+                    .video
+                    .graphic_pixel_with_attributes(gvram, scrolls, x, y)
+            })
+            .flatten();
+        let text = if text_enabled && has_tvram {
+            let text_x = (x + u32::from(text_scroll_x)) & 1023;
+            let byte_in_line = text_row_base + (text_x as usize >> 3);
+            let bit = 7 - (text_x as usize & 7);
+            let text_color = ((tvram[byte_in_line] >> bit) & 1)
+                | (((tvram[0x20_000 + byte_in_line] >> bit) & 1) << 1)
+                | (((tvram[0x40_000 + byte_in_line] >> bit) & 1) << 2)
+                | (((tvram[0x60_000 + byte_in_line] >> bit) & 1) << 3);
+            (text_color != 0).then(|| text_pal[usize::from(text_color)])
+        } else {
+            None
+        };
+        let sprite = (sprites_enabled && sprite_line[pixel] & 0x1_0000 != 0)
+            .then_some(sprite_line[pixel] as u16);
+        let mut front: Option<(u8, u8, u16, bool, bool)> = None;
+        let mut behind: Option<(u8, u8, u16, bool, bool)> = None;
+        let mut add_layer = |layer: (u8, u8, u16, bool, bool)| {
+            let in_front_of =
+                |left: &(u8, u8, u16, bool, bool), right: &(u8, u8, u16, bool, bool)| {
+                    left.0 < right.0 || left.0 == right.0 && left.1 > right.1
+                };
+            if front
+                .as_ref()
+                .is_none_or(|current| in_front_of(&layer, current))
+            {
+                behind = front;
+                front = Some(layer);
+            } else if behind
+                .as_ref()
+                .is_none_or(|current| in_front_of(&layer, current))
+            {
+                behind = Some(layer);
+            }
+        };
+        if let Some((value, special)) = graphic {
+            let priority = if special && special_priority_enabled {
+                0
+            } else {
+                graphic_priority
+            };
+            let tie = if special && special_priority_enabled {
+                3
+            } else {
+                0
+            };
+            add_layer((priority, tie, value, true, special));
+        }
+        if let Some(value) = sprite {
+            add_layer((sprite_priority, 1, value, false, false));
+        }
+        if let Some(value) = text {
+            add_layer((text_priority, 2, value, false, false));
+        }
+        line[pixel] = match (front, behind) {
+            (Some(front), Some(behind)) if half_transparency_enabled && front.3 && front.4 => {
+                color::blend_half(front.2, behind.2)
+            }
+            (Some(front), None) if half_transparency_enabled && front.3 && front.4 => {
+                color::blend_half(front.2, backdrop)
+            }
+            (Some(front), _) => front.2,
+            (None, _) => backdrop,
+        };
     }
 }
 
@@ -1738,10 +2105,10 @@ mod tests {
         let mut frame = vec![0; 2];
 
         bus.frame_boundary_pending = true;
-        assert_eq!(bus.take_scanout(&mut frame), Some((2, 1, true)));
+        assert_eq!(bus.take_scanout(&mut frame, (2, 1)), Some((2, 1, Some((0, 0)))));
         assert_eq!(frame, [0x1234, 0x5678]);
         bus.frame_boundary_pending = true;
-        assert_eq!(bus.take_scanout(&mut frame), Some((2, 1, false)));
+        assert_eq!(bus.take_scanout(&mut frame, (2, 1)), Some((2, 1, None)));
     }
 
     #[test]
@@ -2109,5 +2476,42 @@ mod tests {
             assert!(bus.write_io(HDC_BASE + 1, 0x55));
             assert!(bus.read_io(HDC_BASE + 0x21).is_some());
         }
+    }
+
+    #[test]
+    /// 静止フレームの再描画省略と部分変更時のダーティY行範囲検出を検証する。
+    fn static_frame_skips_redraw_and_tracks_dirty_lines() {
+        let mut bus = Bus::new(&MachineConfig::default(), 1024 * 1024);
+        bus.write_io(VIDEO_BASE + 0x601, 0x20); // text layer enable
+        bus.write_io(VIDEO_BASE + 0x202, 0x07);
+        bus.write_io(VIDEO_BASE + 0x203, 0xc0);
+        bus.write_mapped(TVRAM_BASE + 5 * 128, 0x80); // y=5, x=0
+
+        let mut frame = vec![0u16; 768 * 512];
+        // 1フレーム目: 初回描画
+        while !bus.frame_boundary_pending {
+            bus.tick(bus.scheduler.cycles_until_next_event());
+        }
+        let first = bus.take_scanout(&mut frame, (768, 512));
+        assert_eq!(first, Some((768, 512, Some((5, 5)))));
+        assert_eq!(frame[5 * 768], 0x07c0);
+
+        // 2フレーム目: 書き込みなし → クリーンフレーム省略が効き dirty=None
+        while !bus.frame_boundary_pending {
+            bus.tick(bus.scheduler.cycles_until_next_event());
+        }
+        assert!(bus.skip_scanout_render);
+        assert_eq!(bus.take_scanout(&mut frame, (768, 512)), Some((768, 512, None)));
+
+        // 3フレーム目: y=20 だけ変更 → dirty=(20, 20)
+        bus.write_mapped(TVRAM_BASE + 20 * 128, 0x80);
+        while !bus.frame_boundary_pending {
+            bus.tick(bus.scheduler.cycles_until_next_event());
+        }
+        assert_eq!(
+            bus.take_scanout(&mut frame, (768, 512)),
+            Some((768, 512, Some((20, 20))))
+        );
+        assert_eq!(frame[20 * 768], 0x07c0);
     }
 }

@@ -4,15 +4,12 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Signal {
-    HorizontalSync,
-    Raster,
-    VerticalDisplayStart,
-    VerticalDisplayEnd,
-    /// 可視領域の最終走査線を終え、1frameのscanoutが確定した。
-    FrameBoundary,
-}
+pub(crate) const SIGNAL_HSYNC: u8 = 1 << 0;
+pub(crate) const SIGNAL_RASTER: u8 = 1 << 1;
+pub(crate) const SIGNAL_VDISP_START: u8 = 1 << 2;
+pub(crate) const SIGNAL_VDISP_END: u8 = 1 << 3;
+/// 可視領域の最終走査線を終え、1frameのscanoutが確定した。
+pub(crate) const SIGNAL_FRAME_BOUNDARY: u8 = 1 << 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Crtc {
@@ -100,18 +97,19 @@ impl Crtc {
         None
     }
 
-    /// CRTCを次の走査線へ進め、フレーム終端なら新しいフレームを開始する。
-    pub(crate) fn next_scanline(&mut self) -> Vec<Signal> {
+    /// CRTCを次の走査線へ進め、発生した信号のビットマスクをヒープ確保なしで返す。
+    #[inline]
+    pub(crate) fn next_scanline(&mut self) -> u8 {
         self.current_line = (self.current_line + 1) % self.v_total.max(1);
-        let mut signals = vec![Signal::HorizontalSync];
+        let mut signals = SIGNAL_HSYNC;
         if self.current_line == self.raster_line {
-            signals.push(Signal::Raster);
+            signals |= SIGNAL_RASTER;
         }
         if self.current_line == self.v_start {
-            signals.push(Signal::VerticalDisplayStart);
+            signals |= SIGNAL_VDISP_START;
         }
         if self.current_line == self.v_end {
-            signals.push(Signal::VerticalDisplayEnd);
+            signals |= SIGNAL_VDISP_END;
         }
         let boundary_line = if self.v_end < self.v_total {
             self.v_end
@@ -119,7 +117,7 @@ impl Crtc {
             0
         };
         if self.current_line == boundary_line {
-            signals.push(Signal::FrameBoundary);
+            signals |= SIGNAL_FRAME_BOUNDARY;
         }
         signals
     }

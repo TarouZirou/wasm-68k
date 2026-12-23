@@ -175,6 +175,14 @@ impl Dma {
         }
     }
 
+    /// 転送実行中（ACT=1かつ未停止・残量あり）のチャネルが1つでもあるかを返す。
+    #[inline]
+    pub(crate) fn has_active_transfer(&self) -> bool {
+        self.channels
+            .iter()
+            .any(|state| state.csr & 0x08 != 0 && state.ccr & 0x20 == 0 && state.mtc != 0)
+    }
+
     /// DMA転送後のアドレス・残量・終了条件を更新する。
     pub(crate) fn next_transfer(&self, channel: usize) -> Option<Transfer> {
         let state = self.channels.get(channel)?;

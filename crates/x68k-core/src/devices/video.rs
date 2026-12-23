@@ -8,6 +8,13 @@ use super::gvram::GraphicVram;
 pub(crate) struct Video {
     palette_bytes: Vec<u8>,
     registers: [u8; 6],
+    /// `palette_bytes` をホスト endian の u16 へ展開したキャッシュ。
+    #[serde(skip, default = "default_palette_cache")]
+    palette_cache: Box<[u16; 512]>,
+}
+
+fn default_palette_cache() -> Box<[u16; 512]> {
+    Box::new([0; 512])
 }
 
 impl Default for Video {
@@ -16,6 +23,7 @@ impl Default for Video {
         Self {
             palette_bytes: vec![0; 1024],
             registers: [0; 6],
+            palette_cache: default_palette_cache(),
         }
     }
 }
@@ -35,12 +43,38 @@ impl Video {
     /// 対象のメモリまたはレジスタへ値を書き込み、関連する副作用を反映する。
     pub(crate) fn write(&mut self, offset: u32, value: u8) {
         match offset {
-            0..=0x3ff => self.palette_bytes[offset as usize] = value,
+            0..=0x3ff => {
+                let idx = offset as usize;
+                self.palette_bytes[idx] = value;
+                let entry = idx >> 1;
+                let base = entry << 1;
+                self.palette_cache[entry] =
+                    u16::from_be_bytes([self.palette_bytes[base], self.palette_bytes[base + 1]]);
+            }
             0x400..=0x401 => self.registers[(offset - 0x400) as usize] = value,
             0x500..=0x501 => self.registers[2 + (offset - 0x500) as usize] = value,
             0x600..=0x601 => self.registers[4 + (offset - 0x600) as usize] = value,
             _ => {}
         }
+    }
+
+    /// デシリアライズ直後に `palette_bytes` からパレットキャッシュを再構築する。
+    pub(crate) fn rebuild_palette_cache(&mut self) {
+        for (entry, pair) in self
+            .palette_cache
+            .iter_mut()
+            .zip(self.palette_bytes.chunks_exact(2))
+        {
+            *entry = u16::from_be_bytes([pair[0], pair[1]]);
+        }
+    }
+
+    /// テキストパレット0..16をキャッシュから一括コピーする。
+    #[inline]
+    pub(crate) fn text_palette_16(&self) -> [u16; 16] {
+        let mut table = [0u16; 16];
+        table.copy_from_slice(&self.palette_cache[256..272]);
+        table
     }
 
     /// グラフィックVRAM層が現在表示許可されているかを返す。
@@ -87,13 +121,120 @@ impl Video {
     }
 
     /// 現在のレジスタ値または入力から `text_colour` に対応する描画・転送情報を算出して返す。
+    #[inline]
     pub(crate) fn text_colour(&self, index: u8) -> u16 {
-        self.palette(256 + usize::from(index))
+        self.palette_cache[256 + usize::from(index)]
     }
 
     /// 全表示layerが透明な画素へ出るgraphics palette 0（backdrop）。
+    #[inline]
     pub(crate) fn backdrop_colour(&self) -> u16 {
-        self.palette(0)
+        self.palette_cache[0]
+    }
+
+    /// 特殊合成なし（通常時）に1走査線分のグラフィック層を出力ラインへ直接上書き合成する。
+    pub(crate) fn overlay_graphics_scanline(
+        &self,
+        vram: &GraphicVram,
+        scroll: [[u16; 2]; 4],
+        y: u32,
+        line: &mut [u16],
+    ) {
+        let palette = &self.palette_cache;
+        match self.registers[1] & 3 {
+            0 => {
+                // 16色モード: 有効プレーンを背面から前面へ順に上書きする。
+                let enable = self.registers[5];
+                let pri = self.registers[3];
+                for rank in (0..4).rev() {
+                    if enable & (1 << rank) == 0 {
+                        continue;
+                    }
+                    let plane = ((pri >> (rank * 2)) & 3) as usize;
+                    let sx_base = usize::from(scroll[plane][0]);
+                    let row = vram.row(y + u32::from(scroll[plane][1]));
+                    match plane {
+                        0 => {
+                            for (x, dst) in line.iter_mut().enumerate() {
+                                let index = row[((x + sx_base) & 511) * 2] & 0x0f;
+                                if index != 0 {
+                                    *dst = palette[usize::from(index)];
+                                }
+                            }
+                        }
+                        1 => {
+                            for (x, dst) in line.iter_mut().enumerate() {
+                                let index = row[((x + sx_base) & 511) * 2] >> 4;
+                                if index != 0 {
+                                    *dst = palette[usize::from(index)];
+                                }
+                            }
+                        }
+                        2 => {
+                            for (x, dst) in line.iter_mut().enumerate() {
+                                let index = row[((x + sx_base) & 511) * 2 + 1] & 0x0f;
+                                if index != 0 {
+                                    *dst = palette[usize::from(index)];
+                                }
+                            }
+                        }
+                        _ => {
+                            for (x, dst) in line.iter_mut().enumerate() {
+                                let index = row[((x + sx_base) & 511) * 2 + 1] >> 4;
+                                if index != 0 {
+                                    *dst = palette[usize::from(index)];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            1 | 2 => {
+                // 256色モード
+                let enable = self.registers[5];
+                let page0_priority = self.registers[3] & 3;
+                let page1_priority = (self.registers[3] >> 4) & 3;
+                let order = if page0_priority <= page1_priority {
+                    [1usize, 0]
+                } else {
+                    [0usize, 1]
+                };
+                for page in order {
+                    let mask = if page == 0 { 1 } else { 4 };
+                    if enable & mask == 0 {
+                        continue;
+                    }
+                    let sx0 = usize::from(scroll[page * 2][0]);
+                    let row0 = vram.row(y + u32::from(scroll[page * 2][1]));
+                    let sx1 = usize::from(scroll[page * 2 + 1][0]);
+                    let row1 = vram.row(y + u32::from(scroll[page * 2 + 1][1]));
+                    let byte_off = page;
+                    for (x, dst) in line.iter_mut().enumerate() {
+                        let low = row0[((x + sx0) & 511) * 2 + byte_off];
+                        let high = row1[((x + sx1) & 511) * 2 + byte_off];
+                        let index = (low & 0x0f) | (high & 0xf0);
+                        if index != 0 {
+                            *dst = palette[usize::from(index)];
+                        }
+                    }
+                }
+            }
+            _ => {
+                // 65536色直接色モード
+                if self.registers[5] & 0x0f == 0 {
+                    return;
+                }
+                let sx_base = usize::from(scroll[0][0]);
+                let row = vram.row(y + u32::from(scroll[0][1]));
+                for (x, dst) in line.iter_mut().enumerate() {
+                    let off = ((x + sx_base) & 511) * 2;
+                    let colour = u16::from_be_bytes([row[off + 1], row[off]]);
+                    if colour != 0 {
+                        *dst = colour;
+                    }
+                }
+            }
+        }
     }
 
     /// 現在のレジスタ値または入力から `layer_priority` に対応する描画・転送情報を算出して返す。
@@ -221,9 +362,9 @@ impl Video {
     }
 
     /// 現在のレジスタ値または入力から `palette` に対応する描画・転送情報を算出して返す。
+    #[inline]
     fn palette(&self, index: usize) -> u16 {
-        let offset = index * 2;
-        u16::from_be_bytes([self.palette_bytes[offset], self.palette_bytes[offset + 1]])
+        self.palette_cache[index]
     }
 }
 

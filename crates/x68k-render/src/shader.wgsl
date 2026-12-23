@@ -47,12 +47,24 @@ fn grbi_to_rgb8(pixel: u32) -> vec3<u32> {
 }
 
 @fragment
-// フレームバッファを読み、任意の CRT 効果を適用して最終色を出力する。
+// CRT効果が無効な通常表示用の最小シェーダ（discard・歪み・走査線分岐なし）。
+fn fs_plain(in: VsOut) -> @location(0) vec4<f32> {
+    let dims = textureDimensions(frame_tex);
+    let uv = clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    let coord = min(vec2<u32>(uv * vec2<f32>(dims)), dims - vec2<u32>(1u, 1u));
+    let packed = textureLoad(frame_tex, vec2<i32>(coord), 0).rg;
+    let pixel = packed.r | (packed.g << 8u);
+    let rgb8 = grbi_to_rgb8(pixel);
+    return vec4<f32>(vec3<f32>(rgb8) / 255.0, 1.0);
+}
+
+@fragment
+// フレームバッファを読み、CRT 効果を適用して最終色を出力する。
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dims = textureDimensions(frame_tex);
     let centered = in.uv * 2.0 - vec2<f32>(1.0);
     let warped = centered * (1.0 + crt.w * dot(centered, centered));
-    let raw_uv = select(in.uv, warped * 0.5 + vec2<f32>(0.5), crt.x > 0.5);
+    let raw_uv = warped * 0.5 + vec2<f32>(0.5);
     if (any(raw_uv < vec2<f32>(0.0)) || any(raw_uv > vec2<f32>(1.0))) {
         discard;
     }
@@ -65,15 +77,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // 各チャネルは (5bit << 1) | I の 6bit としてデコードし、8bit に伸長する
     let rgb8 = grbi_to_rgb8(pixel);
     var rgb = vec3<f32>(rgb8) / 255.0;
-    if (crt.x > 0.5) {
-        let scan = select(1.0 - crt.y, 1.0, (coord.y & 1u) == 0u);
-        let lane = coord.x % 3u;
-        let mask = vec3<f32>(
-            select(1.0 - crt.z, 1.0, lane == 0u),
-            select(1.0 - crt.z, 1.0, lane == 1u),
-            select(1.0 - crt.z, 1.0, lane == 2u),
-        );
-        rgb *= scan * mask;
-    }
+    let scan = select(1.0 - crt.y, 1.0, (coord.y & 1u) == 0u);
+    let lane = coord.x % 3u;
+    let mask = vec3<f32>(
+        select(1.0 - crt.z, 1.0, lane == 0u),
+        select(1.0 - crt.z, 1.0, lane == 1u),
+        select(1.0 - crt.z, 1.0, lane == 2u),
+    );
+    rgb *= scan * mask;
     return vec4<f32>(rgb, 1.0);
 }

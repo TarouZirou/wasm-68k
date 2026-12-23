@@ -67,9 +67,13 @@ struct ChannelParameters {
     operators: [OperatorParameters; 4],
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct RenderParameters {
     channels: [ChannelParameters; 8],
+}
+
+fn all_dirty_channels() -> u8 {
+    0xff
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +97,10 @@ pub(super) struct Ym2151 {
     resample_previous: [i16; 2],
     resample_current: [i16; 2],
     resample_started: bool,
+    #[serde(skip, default)]
+    cached_params: RenderParameters,
+    #[serde(skip, default = "all_dirty_channels")]
+    dirty_channels: u8,
     #[serde(skip, default)]
     diagnostic_register_writes: u64,
     #[serde(skip, default)]
@@ -124,6 +132,8 @@ impl Default for Ym2151 {
             resample_previous: [0; 2],
             resample_current: [0; 2],
             resample_started: false,
+            cached_params: RenderParameters::default(),
+            dirty_channels: 0xff,
             diagnostic_register_writes: 0,
             diagnostic_key_ons: 0,
             diagnostic_peak: 0,
@@ -166,6 +176,9 @@ impl Ym2151 {
             self.registers[target] = value & 0x7f;
         } else if register != 0x1a {
             self.registers[register_index] = value;
+            if register >= 0x20 && previous != value {
+                self.dirty_channels |= 1 << (register & 7);
+            }
         }
 
         match register {
@@ -200,7 +213,7 @@ impl Ym2151 {
         if channel_index >= self.channels.len() {
             return;
         }
-        let parameters = self.render_parameters();
+        self.ensure_channel_parameters(channel_index);
         for slot in 0..4 {
             let keyed = value & (1 << (slot + 3)) != 0;
             let operator = &mut self.channels[channel_index].operators[slot];
@@ -212,7 +225,7 @@ impl Ym2151 {
                 self.diagnostic_key_ons = self.diagnostic_key_ons.saturating_add(1);
                 operator.phase = 0;
                 operator.envelope_state = EG_ATTACK;
-                if parameters.channels[channel_index].operators[slot].envelope_rates
+                if self.cached_params.channels[channel_index].operators[slot].envelope_rates
                     [usize::from(EG_ATTACK)]
                     >= 62
                 {
@@ -272,23 +285,28 @@ impl Ym2151 {
 
     /// 指定サンプル数のFM・ADPCMステレオPCMを生成する。
     pub(super) fn generate(&mut self, frames: usize, sample_rate: u32, output: &mut Vec<f32>) {
-        let parameters = self.render_parameters();
+        if frames == 0 {
+            return;
+        }
+        self.ensure_all_parameters();
         output.reserve(frames * 2);
+        const INV_32768: f32 = 1.0 / 32768.0;
         for _ in 0..frames {
-            let sample = self.resampled_sample(sample_rate, &parameters);
-            output.push(f32::from(sample[0]) / 32768.0);
-            output.push(f32::from(sample[1]) / 32768.0);
+            let sample = self.resampled_sample(sample_rate);
+            output.push(f32::from(sample[0]) * INV_32768);
+            output.push(f32::from(sample[1]) * INV_32768);
         }
     }
 
     /// YM2151ネイティブ出力をホストのサンプルレートへ補間する。
-    fn resampled_sample(&mut self, sample_rate: u32, parameters: &RenderParameters) -> [i16; 2] {
+    #[inline]
+    fn resampled_sample(&mut self, sample_rate: u32) -> [i16; 2] {
         if sample_rate == OPM_SAMPLE_RATE {
-            return self.native_sample(parameters);
+            return self.native_sample();
         }
 
         if !self.resample_started {
-            self.resample_current = self.native_sample(parameters);
+            self.resample_current = self.native_sample();
             self.resample_previous = self.resample_current;
             self.resample_started = true;
         }
@@ -296,74 +314,88 @@ impl Ym2151 {
         while self.resample_accumulator >= sample_rate {
             self.resample_accumulator -= sample_rate;
             self.resample_previous = self.resample_current;
-            self.resample_current = self.native_sample(parameters);
+            self.resample_current = self.native_sample();
         }
         let fraction = self.resample_accumulator;
-        std::array::from_fn(|channel| {
-            let previous = i64::from(self.resample_previous[channel]);
-            let current = i64::from(self.resample_current[channel]);
-            let interpolated =
-                previous * i64::from(sample_rate - fraction) + current * i64::from(fraction);
-            (interpolated / i64::from(sample_rate)) as i16
-        })
+        let prev_weight = i64::from(sample_rate - fraction);
+        let curr_weight = i64::from(fraction);
+        let denom = i64::from(sample_rate);
+        [
+            ((i64::from(self.resample_previous[0]) * prev_weight
+                + i64::from(self.resample_current[0]) * curr_weight)
+                / denom) as i16,
+            ((i64::from(self.resample_previous[1]) * prev_weight
+                + i64::from(self.resample_current[1]) * curr_weight)
+                / denom) as i16,
+        ]
     }
 
     /// YM2151の全オペレータをネイティブレートで合成する。
-    fn native_sample(&mut self, parameters: &RenderParameters) -> [i16; 2] {
+    fn native_sample(&mut self) -> [i16; 2] {
         // OPMのEGはFM clock 3回につき1回。x.2 counterの欠番を飛ばす。
         self.envelope_counter = self.envelope_counter.wrapping_add(1);
         if self.envelope_counter & 3 == 3 {
             self.envelope_counter = self.envelope_counter.wrapping_add(1);
         }
         let lfo_pm = self.clock_noise_and_lfo();
+        let clock_eg = self.envelope_counter & 3 == 0;
+        let eg_step = self.envelope_counter >> 2;
+        let pmd_active = self.registers[0x1a] & 0x7f != 0;
+        let noise_enabled = self.registers[0x0f] & 0x80 != 0;
+        let lfo_amplitude = self.lfo_amplitude;
+        let noise_state = self.noise_state;
 
-        // 全operatorがrelease完了なら、key-on時にphaseがresetされるためPG/EGと
-        // algorithm演算を省ける。LFO/noiseだけは無音中も実時間どおり進める。
-        if self.channels.iter().all(|channel| {
-            channel
+        let mut output = [0i32; 2];
+        let mut any_active = false;
+        for channel_index in 0..8 {
+            let channel = &mut self.channels[channel_index];
+            // 全operatorがrelease完了しているchannelは、key-on時にphaseがresetされるため
+            // PG/EGとalgorithm演算を丸ごと省ける。LFO/noiseだけは上で実時間どおり進めている。
+            if channel
                 .operators
                 .iter()
                 .all(|operator| !operator.key_on && operator.envelope == 0x3ff)
-        }) {
-            for channel in &mut self.channels {
+            {
                 channel.feedback = [0; 2];
                 channel.feedback_input = 0;
+                continue;
             }
-            return [0; 2];
-        }
-
-        for (channel, channel_parameters) in self.channels.iter_mut().zip(&parameters.channels) {
+            any_active = true;
+            let channel_parameters = &self.cached_params.channels[channel_index];
             channel.feedback[0] = channel.feedback[1];
             channel.feedback[1] = channel.feedback_input;
+            let use_pm = pmd_active && channel_parameters.pm_sensitivity != 0;
             for (operator, operator_parameters) in channel
                 .operators
                 .iter_mut()
                 .zip(&channel_parameters.operators)
             {
-                if self.envelope_counter & 3 == 0 {
-                    clock_envelope(operator, operator_parameters, self.envelope_counter >> 2);
+                if clock_eg {
+                    clock_envelope(operator, operator_parameters, eg_step);
                 }
-                let phase_step =
-                    if channel_parameters.pm_sensitivity == 0 || self.registers[0x1a] & 0x7f == 0 {
-                        operator_parameters.phase_step
-                    } else {
-                        compute_phase_step(
-                            operator_parameters,
-                            channel_parameters.pm_sensitivity,
-                            lfo_pm,
-                        )
-                    };
+                let phase_step = if !use_pm {
+                    operator_parameters.phase_step
+                } else {
+                    compute_phase_step(
+                        operator_parameters,
+                        channel_parameters.pm_sensitivity,
+                        lfo_pm,
+                    )
+                };
                 operator.phase = operator.phase.wrapping_add(phase_step);
             }
-        }
-
-        let mut output = [0i32; 2];
-        for channel_index in 0..8 {
-            self.output_channel(
+            output_channel(
+                channel,
                 channel_index,
-                &parameters.channels[channel_index],
+                channel_parameters,
+                lfo_amplitude,
+                noise_enabled,
+                noise_state,
                 &mut output,
             );
+        }
+        if !any_active {
+            return [0; 2];
         }
         let output = [roundtrip_fp(output[0]), roundtrip_fp(output[1])];
         self.diagnostic_peak = self.diagnostic_peak.max(output[0].unsigned_abs());
@@ -371,141 +403,84 @@ impl Ym2151 {
         output
     }
 
-    /// YM2151のアルゴリズムに従いオペレータを接続して1チャンネルを合成する。
-    fn output_channel(
-        &mut self,
-        channel_index: usize,
-        parameters: &ChannelParameters,
-        output: &mut [i32; 2],
-    ) {
-        let am_offset = if parameters.am_sensitivity == 0 {
-            0
-        } else {
-            u16::from(self.lfo_amplitude) << (parameters.am_sensitivity - 1)
-        };
-        let feedback_level = parameters.control >> 3 & 7;
-        let feedback = if feedback_level == 0 {
-            0
-        } else {
-            (i32::from(self.channels[channel_index].feedback[0])
-                + i32::from(self.channels[channel_index].feedback[1]))
-                >> (10 - feedback_level)
-        };
-        let channel = &mut self.channels[channel_index];
-        let first = operator_output(
-            &channel.operators[0],
-            &parameters.operators[0],
-            feedback,
-            am_offset,
-        );
-        channel.feedback_input = first as i16;
-
-        let algorithm = parameters.control & 7;
-        const OP2_INPUT: [usize; 8] = [1, 0, 0, 1, 1, 1, 1, 0];
-        const OP3_INPUT: [usize; 8] = [2, 5, 2, 0, 0, 1, 0, 0];
-        const OP4_INPUT: [usize; 8] = [3, 3, 6, 7, 3, 1, 0, 0];
-        const CARRIERS: [u8; 8] = [0, 0, 0, 0, 0b010, 0b110, 0b110, 0b111];
-        let algorithm_index = usize::from(algorithm);
-        let mut operator_outputs = [0i16; 8];
-        operator_outputs[1] = first as i16;
-        operator_outputs[2] = operator_output(
-            &channel.operators[1],
-            &parameters.operators[1],
-            i32::from(operator_outputs[OP2_INPUT[algorithm_index]]) >> 1,
-            am_offset,
-        ) as i16;
-        operator_outputs[5] = operator_outputs[1].wrapping_add(operator_outputs[2]);
-        operator_outputs[3] = operator_output(
-            &channel.operators[2],
-            &parameters.operators[2],
-            i32::from(operator_outputs[OP3_INPUT[algorithm_index]]) >> 1,
-            am_offset,
-        ) as i16;
-        operator_outputs[6] = operator_outputs[1].wrapping_add(operator_outputs[3]);
-        operator_outputs[7] = operator_outputs[2].wrapping_add(operator_outputs[3]);
-
-        let mut result = if channel_index == 7 && self.registers[0x0f] & 0x80 != 0 {
-            let attenuation =
-                effective_attenuation(&channel.operators[3], &parameters.operators[3], am_offset);
-            let noise = i32::from((attenuation ^ 0x3ff) << 1);
-            if self.noise_state != 0 { -noise } else { noise }
-        } else {
-            operator_output(
-                &channel.operators[3],
-                &parameters.operators[3],
-                i32::from(operator_outputs[OP4_INPUT[algorithm_index]]) >> 1,
-                am_offset,
-            )
-        };
-        for (slot, carrier_bit) in [(1usize, 1u8), (2, 2), (3, 4)] {
-            if CARRIERS[algorithm_index] & carrier_bit != 0 {
-                result = (result + i32::from(operator_outputs[slot])).clamp(-32768, 32767);
-            }
+    /// 変更があった全チャンネルの合成パラメータキャッシュを更新する。
+    #[inline]
+    fn ensure_all_parameters(&mut self) {
+        let mut mask = self.dirty_channels;
+        if mask == 0 {
+            return;
         }
-
-        // X68000側で使われるRL順: bit7=left、bit6=right。
-        if parameters.control & 0x80 != 0 {
-            output[0] += result;
-        }
-        if parameters.control & 0x40 != 0 {
-            output[1] += result;
+        self.dirty_channels = 0;
+        while mask != 0 {
+            let channel_index = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            self.cached_params.channels[channel_index] =
+                self.compute_channel_parameters(channel_index);
         }
     }
 
-    /// 現在の映像状態を出力先へ描画し、表示に必要な変換を適用する。
-    fn render_parameters(&self) -> RenderParameters {
+    /// 指定チャンネルの合成パラメータキャッシュが古ければ更新する。
+    #[inline]
+    fn ensure_channel_parameters(&mut self, channel_index: usize) {
+        let bit = 1u8 << channel_index;
+        if self.dirty_channels & bit != 0 {
+            self.dirty_channels &= !bit;
+            self.cached_params.channels[channel_index] =
+                self.compute_channel_parameters(channel_index);
+        }
+    }
+
+    /// 指定チャンネルのレジスタから合成用パラメータを算出する。
+    fn compute_channel_parameters(&self, channel_index: usize) -> ChannelParameters {
         // register bank順は M1, M2, C1, C2。接続順 M1, C1, M2, C2へ直す。
         const REGISTER_SLOT: [usize; 4] = [0, 2, 1, 3];
-        let channels = std::array::from_fn(|channel_index| {
-            let key_code = self.registers[0x28 + channel_index] & 0x7f;
-            let key_fraction = self.registers[0x30 + channel_index] >> 2;
-            let block_frequency = (u32::from(key_code) << 6) | u32::from(key_fraction);
-            let keycode = (block_frequency >> 8) & 0x1f;
-            let operators = std::array::from_fn(|slot| {
-                let offset = REGISTER_SLOT[slot] * 8 + channel_index;
-                let detune_register = self.registers[0x40 + offset] >> 4 & 7;
-                let multiple = u32::from(self.registers[0x40 + offset] & 0x0f) * 2;
-                let multiple = multiple.max(1);
-                let detune = detune_adjustment(detune_register, keycode as usize);
-                let key_scale = self.registers[0x80 + offset] >> 6;
-                let key_rate = keycode >> (key_scale ^ 3);
-                let effective_rate = |raw: u32| {
-                    if raw == 0 {
-                        0
-                    } else {
-                        (raw + key_rate).min(63) as u8
-                    }
-                };
-                let sustain = u16::from(self.registers[0xe0 + offset] >> 4);
-                let sustain = (sustain | ((sustain + 1) & 0x10)) << 5;
-                let mut parameters = OperatorParameters {
-                    block_frequency,
-                    detune,
-                    detune2: self.registers[0xc0 + offset] >> 6 & 3,
-                    multiple,
-                    phase_step: 0,
-                    total_level: u16::from(self.registers[0x60 + offset] & 0x7f) << 3,
-                    sustain_level: sustain,
-                    envelope_rates: [
-                        effective_rate(u32::from(self.registers[0x80 + offset] & 0x1f) * 2),
-                        effective_rate(u32::from(self.registers[0xa0 + offset] & 0x1f) * 2),
-                        effective_rate(u32::from(self.registers[0xc0 + offset] & 0x1f) * 2),
-                        effective_rate(u32::from(self.registers[0xe0 + offset] & 0x0f) * 4 + 2),
-                    ],
-                    amplitude_modulation: self.registers[0xa0 + offset] & 0x80 != 0,
-                };
-                parameters.phase_step = compute_phase_step(&parameters, 0, 0);
-                parameters
-            });
-            let sensitivity = self.registers[0x38 + channel_index];
-            ChannelParameters {
-                control: self.registers[0x20 + channel_index],
-                pm_sensitivity: sensitivity >> 4 & 7,
-                am_sensitivity: sensitivity & 3,
-                operators,
-            }
+        let key_code = self.registers[0x28 + channel_index] & 0x7f;
+        let key_fraction = self.registers[0x30 + channel_index] >> 2;
+        let block_frequency = (u32::from(key_code) << 6) | u32::from(key_fraction);
+        let keycode = (block_frequency >> 8) & 0x1f;
+        let operators = std::array::from_fn(|slot| {
+            let offset = REGISTER_SLOT[slot] * 8 + channel_index;
+            let detune_register = self.registers[0x40 + offset] >> 4 & 7;
+            let multiple = u32::from(self.registers[0x40 + offset] & 0x0f) * 2;
+            let multiple = multiple.max(1);
+            let detune = detune_adjustment(detune_register, keycode as usize);
+            let key_scale = self.registers[0x80 + offset] >> 6;
+            let key_rate = keycode >> (key_scale ^ 3);
+            let effective_rate = |raw: u32| {
+                if raw == 0 {
+                    0
+                } else {
+                    (raw + key_rate).min(63) as u8
+                }
+            };
+            let sustain = u16::from(self.registers[0xe0 + offset] >> 4);
+            let sustain = (sustain | ((sustain + 1) & 0x10)) << 5;
+            let mut parameters = OperatorParameters {
+                block_frequency,
+                detune,
+                detune2: self.registers[0xc0 + offset] >> 6 & 3,
+                multiple,
+                phase_step: 0,
+                total_level: u16::from(self.registers[0x60 + offset] & 0x7f) << 3,
+                sustain_level: sustain,
+                envelope_rates: [
+                    effective_rate(u32::from(self.registers[0x80 + offset] & 0x1f) * 2),
+                    effective_rate(u32::from(self.registers[0xa0 + offset] & 0x1f) * 2),
+                    effective_rate(u32::from(self.registers[0xc0 + offset] & 0x1f) * 2),
+                    effective_rate(u32::from(self.registers[0xe0 + offset] & 0x0f) * 4 + 2),
+                ],
+                amplitude_modulation: self.registers[0xa0 + offset] & 0x80 != 0,
+            };
+            parameters.phase_step = compute_phase_step(&parameters, 0, 0);
+            parameters
         });
-        RenderParameters { channels }
+        let sensitivity = self.registers[0x38 + channel_index];
+        ChannelParameters {
+            control: self.registers[0x20 + channel_index],
+            pm_sensitivity: sensitivity >> 4 & 7,
+            am_sensitivity: sensitivity & 3,
+            operators,
+        }
     }
 
     /// 指定された時間またはクロック分だけ状態機械を進め、発生した事象を処理する。
@@ -566,7 +541,7 @@ impl Ym2151 {
     #[cfg(test)]
     /// エンベロープとTLからオペレータの合成減衰量を返す。
     pub(super) fn operator_total_level(&self, channel: usize, slot: usize) -> u16 {
-        self.render_parameters().channels[channel].operators[slot].total_level
+        self.compute_channel_parameters(channel).operators[slot].total_level
     }
 
     /// 現在の状態や結果を利用者向けの診断情報として提示する。
@@ -590,7 +565,95 @@ impl Ym2151 {
     }
 }
 
+/// YM2151のアルゴリズムに従いオペレータを接続して1チャンネルを合成する。
+#[inline]
+fn output_channel(
+    channel: &mut Channel,
+    channel_index: usize,
+    parameters: &ChannelParameters,
+    lfo_amplitude: u8,
+    noise_enabled: bool,
+    noise_state: u8,
+    output: &mut [i32; 2],
+) {
+    let am_offset = if parameters.am_sensitivity == 0 {
+        0
+    } else {
+        u16::from(lfo_amplitude) << (parameters.am_sensitivity - 1)
+    };
+    let feedback_level = parameters.control >> 3 & 7;
+    let feedback = if feedback_level == 0 {
+        0
+    } else {
+        (i32::from(channel.feedback[0]) + i32::from(channel.feedback[1])) >> (10 - feedback_level)
+    };
+    let first = operator_output(
+        &channel.operators[0],
+        &parameters.operators[0],
+        feedback,
+        am_offset,
+    );
+    channel.feedback_input = first as i16;
+
+    let algorithm = parameters.control & 7;
+    const OP2_INPUT: [usize; 8] = [1, 0, 0, 1, 1, 1, 1, 0];
+    const OP3_INPUT: [usize; 8] = [2, 5, 2, 0, 0, 1, 0, 0];
+    const OP4_INPUT: [usize; 8] = [3, 3, 6, 7, 3, 1, 0, 0];
+    const CARRIERS: [u8; 8] = [0, 0, 0, 0, 0b010, 0b110, 0b110, 0b111];
+    let algorithm_index = usize::from(algorithm);
+    let mut operator_outputs = [0i16; 8];
+    operator_outputs[1] = first as i16;
+    operator_outputs[2] = operator_output(
+        &channel.operators[1],
+        &parameters.operators[1],
+        i32::from(operator_outputs[OP2_INPUT[algorithm_index]]) >> 1,
+        am_offset,
+    ) as i16;
+    operator_outputs[5] = operator_outputs[1].wrapping_add(operator_outputs[2]);
+    operator_outputs[3] = operator_output(
+        &channel.operators[2],
+        &parameters.operators[2],
+        i32::from(operator_outputs[OP3_INPUT[algorithm_index]]) >> 1,
+        am_offset,
+    ) as i16;
+    operator_outputs[6] = operator_outputs[1].wrapping_add(operator_outputs[3]);
+    operator_outputs[7] = operator_outputs[2].wrapping_add(operator_outputs[3]);
+
+    let mut result = if channel_index == 7 && noise_enabled {
+        let attenuation =
+            effective_attenuation(&channel.operators[3], &parameters.operators[3], am_offset);
+        let noise = i32::from((attenuation ^ 0x3ff) << 1);
+        if noise_state != 0 { -noise } else { noise }
+    } else {
+        operator_output(
+            &channel.operators[3],
+            &parameters.operators[3],
+            i32::from(operator_outputs[OP4_INPUT[algorithm_index]]) >> 1,
+            am_offset,
+        )
+    };
+    let carrier_mask = CARRIERS[algorithm_index];
+    if carrier_mask & 1 != 0 {
+        result = (result + i32::from(operator_outputs[1])).clamp(-32768, 32767);
+    }
+    if carrier_mask & 2 != 0 {
+        result = (result + i32::from(operator_outputs[2])).clamp(-32768, 32767);
+    }
+    if carrier_mask & 4 != 0 {
+        result = (result + i32::from(operator_outputs[3])).clamp(-32768, 32767);
+    }
+
+    // X68000側で使われるRL順: bit7=left、bit6=right。
+    if parameters.control & 0x80 != 0 {
+        output[0] += result;
+    }
+    if parameters.control & 0x40 != 0 {
+        output[1] += result;
+    }
+}
+
 /// 指定された時間またはクロック分だけ状態機械を進め、発生した事象を処理する。
+#[inline]
 fn clock_envelope(operator: &mut Operator, parameters: &OperatorParameters, envelope_counter: u32) {
     if operator.envelope_state == EG_ATTACK && operator.envelope == 0 {
         operator.envelope_state = EG_DECAY;

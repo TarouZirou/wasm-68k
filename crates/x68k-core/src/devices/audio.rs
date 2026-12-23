@@ -359,8 +359,16 @@ impl AudioSystem {
             return;
         }
         self.render_to_frame(frames);
-        output.append(&mut self.frame.output);
-        self.frame = AudioFrame::default();
+        output.extend_from_slice(&self.frame.output);
+        // 確保済みのframe出力バッファを再利用し、毎フレームの再アロケーションを防ぐ。
+        self.frame.active = false;
+        self.frame.cycle_budget = 0;
+        self.frame.sample_frames = 0;
+        self.frame.sample_rate = 0;
+        self.frame.elapsed_cycles = 0;
+        self.frame.instruction_offset = 0;
+        self.frame.generated_frames = 0;
+        self.frame.output.clear();
     }
 
     /// 現在の映像状態を出力先へ描画し、表示に必要な変換を適用する。

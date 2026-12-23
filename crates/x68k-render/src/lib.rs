@@ -19,12 +19,15 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
-    pipeline: wgpu::RenderPipeline,
+    plain_pipeline: wgpu::RenderPipeline,
+    crt_pipeline: wgpu::RenderPipeline,
+    crt_enabled: bool,
     bind_group_layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
     frame_texture: wgpu::Texture,
     crt_buffer: wgpu::Buffer,
     frame_size: (u32, u32),
+    texture_initialized: bool,
     backend: RenderBackend,
 }
 
@@ -78,6 +81,8 @@ impl Renderer {
 
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
+                // 2Dフレーム転送のみのため省電力統合GPUを優先し、外部GPU起動を避ける。
+                power_preference: wgpu::PowerPreference::LowPower,
                 compatible_surface: Some(&surface),
                 ..Default::default()
             })
@@ -92,6 +97,8 @@ impl Renderer {
                 label: Some("x68k device"),
                 // WebGL2 フォールバックでも動く最低限の limits
                 required_limits: wgpu::Limits::downlevel_webgl2_defaults(),
+                // VRAM消費を最小限に抑えるアロケーションヒント
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
                 ..Default::default()
             })
             .await
@@ -153,31 +160,35 @@ impl Renderer {
             immediate_size: 0,
         });
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("x68k frame pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: config.format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let create_pipeline = |label: &str, entry_point: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(entry_point),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: config.format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let plain_pipeline = create_pipeline("x68k plain frame pipeline", "fs_plain");
+        let crt_pipeline = create_pipeline("x68k CRT frame pipeline", "fs_main");
 
         let crt_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("x68k CRT options"),
@@ -200,12 +211,15 @@ impl Renderer {
             device,
             queue,
             config,
-            pipeline,
+            plain_pipeline,
+            crt_pipeline,
+            crt_enabled: false,
             bind_group_layout,
             bind_group,
             frame_texture,
             crt_buffer,
             frame_size: (1, 1),
+            texture_initialized: false,
             backend: info.backend,
         })
     }
@@ -223,6 +237,7 @@ impl Renderer {
         mask_strength: f32,
         curvature: f32,
     ) {
+        self.crt_enabled = enabled;
         let values = [
             if enabled { 1.0 } else { 0.0 },
             scanline_strength.clamp(0.0, 1.0),
@@ -235,7 +250,7 @@ impl Renderer {
 
     /// サーフェス (ウィンドウ / canvas) のリサイズを通知する。
     pub fn resize(&mut self, width: u32, height: u32) {
-        if width > 0 && height > 0 {
+        if width > 0 && height > 0 && (self.config.width != width || self.config.height != height) {
             self.config.width = width;
             self.config.height = height;
             self.surface.configure(&self.device, &self.config);
@@ -243,18 +258,55 @@ impl Renderer {
     }
 
     /// 1 フレームを描画する。`frame` は `fw * fh` 個の GRBi ピクセル。
-    pub fn render(&mut self, frame: &[u16], fw: u32, fh: u32) -> Result<()> {
+    /// 実際にサーフェスへ present できた場合に `Ok(true)` を返す。
+    pub fn render(&mut self, frame: &[u16], fw: u32, fh: u32) -> Result<bool> {
+        self.render_region(frame, fw, fh, None, true)
+    }
+
+    /// 変更行範囲のみを部分アップロードして描画する。
+    ///
+    /// `upload_needed == false` の場合（リサイズやCRT設定変更のみの再描画）は
+    /// GPUへのテクスチャ転送を完全に省く。`dirty_y` が `Some((y_min, y_max))`
+    /// のときは該当走査線帯のみを転送してGPU帯域消費を抑える。
+    pub fn render_region(
+        &mut self,
+        frame: &[u16],
+        fw: u32,
+        fh: u32,
+        dirty_y: Option<(u32, u32)>,
+        upload_needed: bool,
+    ) -> Result<bool> {
         anyhow::ensure!(
-            fw <= MAX_FRAME_WIDTH && fh <= MAX_FRAME_HEIGHT,
-            "frame size {fw}x{fh} exceeds maximum"
+            fw > 0 && fh > 0 && fw <= MAX_FRAME_WIDTH && fh <= MAX_FRAME_HEIGHT,
+            "frame size {fw}x{fh} is out of bounds"
         );
         anyhow::ensure!(
             frame.len() == (fw * fh) as usize,
             "frame buffer length mismatch"
         );
 
-        // 画面モード変更で解像度が変わったらテクスチャを作り直す
+        // 先にサーフェステクスチャを取得する。Occluded/Outdated等で描画を
+        // スキップするフレームで無駄なテクスチャアップロードを行わない。
+        let surface_texture = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(texture)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                // このフレームはスキップして次に備える（未描画なので false を返す）
+                return Ok(false);
+            }
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(&self.device, &self.config);
+                return Ok(false);
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                return Err(anyhow!("surface validation error"));
+            }
+        };
+
+        // 画面モード変更で解像度が変わったら旧VRAMを明示解放して作り直す
+        let mut full_upload = !self.texture_initialized;
         if self.frame_size != (fw, fh) {
+            self.frame_texture.destroy();
             let (texture, bind_group) = Self::create_frame_resources(
                 &self.device,
                 &self.bind_group_layout,
@@ -265,43 +317,47 @@ impl Renderer {
             self.frame_texture = texture;
             self.bind_group = bind_group;
             self.frame_size = (fw, fh);
+            full_upload = true;
         }
 
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.frame_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytemuck::cast_slice(frame),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(fw * 2),
-                rows_per_image: Some(fh),
-            },
-            wgpu::Extent3d {
-                width: fw,
-                height: fh,
-                depth_or_array_layers: 1,
-            },
-        );
-
-        let surface_texture = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(texture)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                // このフレームはスキップして次に備える
-                return Ok(());
-            }
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
-                return Ok(());
-            }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                return Err(anyhow!("surface validation error"));
-            }
-        };
+        if upload_needed || full_upload {
+            let (y_start, y_end) = if full_upload {
+                (0, fh - 1)
+            } else if let Some((y_min, y_max)) = dirty_y {
+                let y0 = y_min.min(fh - 1);
+                let y1 = y_max.min(fh - 1).max(y0);
+                (y0, y1)
+            } else {
+                (0, fh - 1)
+            };
+            let upload_h = y_end - y_start + 1;
+            let pixel_start = (y_start * fw) as usize;
+            let pixel_end = ((y_end + 1) * fw) as usize;
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.frame_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: y_start,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice(&frame[pixel_start..pixel_end]),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(fw * 2),
+                    rows_per_image: Some(upload_h),
+                },
+                wgpu::Extent3d {
+                    width: fw,
+                    height: upload_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.texture_initialized = true;
+        }
 
         let view = surface_texture
             .texture
@@ -338,14 +394,19 @@ impl Renderer {
             let vh = fh as f32 * scale;
             pass.set_viewport((sw - vw) / 2.0, (sh - vh) / 2.0, vw, vh, 0.0, 1.0);
 
-            pass.set_pipeline(&self.pipeline);
+            let pipeline = if self.crt_enabled {
+                &self.crt_pipeline
+            } else {
+                &self.plain_pipeline
+            };
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
 
         self.queue.submit([encoder.finish()]);
         self.queue.present(surface_texture);
-        Ok(())
+        Ok(true)
     }
 
     /// フレームバッファ用テクスチャとバインドグループを作成する。
@@ -432,7 +493,10 @@ mod tests {
     #[test]
     /// `wgsl_formula_matches_shared_grbi_vectors` が想定する振る舞いを満たし、回帰がないことを検証する。
     fn wgsl_formula_matches_shared_grbi_vectors() {
-        assert!(include_str!("shader.wgsl").contains("fn grbi_to_rgb8"));
+        let shader = include_str!("shader.wgsl");
+        assert!(shader.contains("fn grbi_to_rgb8"));
+        assert!(shader.contains("fn fs_plain"));
+        assert!(shader.contains("fn fs_main"));
         let vectors: Vec<Vector> = serde_json::from_str(include_str!(
             "../../x68k-core/tests/fixtures/grbi_vectors.json"
         ))

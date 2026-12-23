@@ -23,6 +23,8 @@ type Emulator = Omit<WebX68k, "frame"> & {
   screen_width(): number;
   /** 現在の論理解像度の縦幅をピクセル単位で返す。 */
   screen_height(): number;
+  /** SRAM内容が書き換わるたびに増える世代番号を返す。 */
+  sram_revision(): bigint;
   /** Web音声出力へ適用するマスター音量を更新する。 */
   set_volume(volume: number): void;
 };
@@ -49,10 +51,25 @@ const $ = <T extends HTMLElement>(id: string): T => {
 };
 
 const canvas = $<HTMLCanvasElement>("screen");
+const screenViewport = $<HTMLDivElement>("screen-viewport");
 const status = $<HTMLParagraphElement>("status");
 const backend = $<HTMLSpanElement>("backend");
 const model = $<HTMLSelectElement>("model");
 const picker = $<HTMLInputElement>("file-picker");
+const pauseButton = $<HTMLButtonElement>("pause");
+const displaySizeSelect = $<HTMLSelectElement>("display-size");
+const volumeInput = $<HTMLInputElement>("volume");
+const crtInput = $<HTMLInputElement>("crt");
+const scanlineInput = $<HTMLInputElement>("scanline");
+const maskInput = $<HTMLInputElement>("mask");
+const curvatureInput = $<HTMLInputElement>("curvature");
+const writeProtectInput = $<HTMLInputElement>("write-protect");
+const gamepadIndexSelect = $<HTMLSelectElement>("gamepad-index");
+const gamepadPortSelect = $<HTMLSelectElement>("gamepad-port");
+const gamepadDeadzoneInput = $<HTMLInputElement>("gamepad-deadzone");
+const gamepadButtonsInput = $<HTMLInputElement>("gamepad-buttons");
+const gamepadStatusSpan = $<HTMLSpanElement>("gamepad-status");
+const stateSlotSelect = $<HTMLSelectElement>("state-slot");
 const autoPauseAfterFirstFrame = new URLSearchParams(location.search).get("autopause") === "1";
 let emulator: Emulator;
 let emulatorReady = false;
@@ -60,11 +77,17 @@ let loadTarget: LoadTarget = "ipl";
 let audioContext: AudioContext | undefined;
 let audioNode: AudioWorkletNode | undefined;
 let gainNode: GainNode | undefined;
+let audioEnabled = false;
 let midiOutput: MIDIOutput | undefined;
 let activeModel = "x68000";
 let uiFrames = 0;
-let lastScreenSize = "";
+let lastScreenWidth = 0;
+let lastScreenHeight = 0;
+let lastSavedSramRevision = -1n;
+let lastGamepadStatus = "未接続";
+let connectedGamepadCount = 0;
 let assetLoadInProgress = false;
+let createEmulatorChain: Promise<void> = Promise.resolve();
 const mountedNames = new Map<LoadTarget, string>();
 const browserStore = new BrowserBinaryStore("wasm-68k", "data");
 const gamepadController = new GamepadController();
@@ -214,6 +237,13 @@ async function bootOfficialHuman68k(): Promise<void> {
   }
 }
 
+/** 機種切替の非同期初期化を直列化し、Wasmインスタンス破棄と再生成の競合を防ぐ。 */
+function scheduleCreateEmulator(): Promise<void> {
+  const next = createEmulatorChain.catch(() => undefined).then(() => createEmulator());
+  createEmulatorChain = next;
+  return next;
+}
+
 /** 必要な構成要素を生成し、呼び出し側が利用できる形で返す。 */
 async function createEmulator(): Promise<void> {
   // Wasm surface生成のawait中に、破棄済みインスタンスをanimateが呼ばないようにする。
@@ -223,7 +253,11 @@ async function createEmulator(): Promise<void> {
   backend.textContent = "初期化中…";
   if (emulator) {
     releaseTransientInputs();
-    await browserStore.put(`sram:${activeModel}`, emulator.export_sram()).catch(console.warn);
+    const sramRev = emulator.sram_revision();
+    if (sramRev !== lastSavedSramRevision) {
+      await browserStore.put(`sram:${activeModel}`, emulator.export_sram()).catch(console.warn);
+      lastSavedSramRevision = sramRev;
+    }
     emulator.free();
   }
   mountedNames.clear();
@@ -231,20 +265,31 @@ async function createEmulator(): Promise<void> {
     $<HTMLSpanElement>(`${drive}-name`).textContent = "空";
   }
   activeModel = model.value;
+  lastScreenWidth = 0;
+  lastScreenHeight = 0;
   emulator = await WebX68k.create(canvas, model.value) as Emulator;
   // 機種切替ではROMは新しいMachineへ引き継がれないため、表示ラベルも初期化する。
   $<HTMLSpanElement>("ipl-name").textContent = "未読込";
   $<HTMLSpanElement>("cgrom-name").textContent = "未読込";
   $<HTMLSpanElement>("scsi-name").textContent = "未読込";
   $<HTMLParagraphElement>("cgrom-hint").hidden = false;
-  $<HTMLButtonElement>("pause").textContent = "一時停止";
+  pauseButton.textContent = "一時停止";
   const savedSram = await browserStore.get(`sram:${activeModel}`).catch(() => undefined);
-  if (savedSram) emulator.load_sram(savedSram);
+  if (savedSram) {
+    try {
+      emulator.load_sram(savedSram);
+    } catch (error) {
+      console.warn("破損した保存SRAMを無視しました", error);
+    }
+  }
+  lastSavedSramRevision = emulator.sram_revision();
   const restoredRoms = await restoreRoms();
+  if (audioEnabled) emulator.set_audio_enabled(true);
+  if (midiOutput) emulator.set_midi_enabled(true);
   backend.textContent = `${emulator.model_name()} · ${emulator.backend_name()}`;
   emulatorReady = true;
   canvas.dataset.emulatorReady = "true";
-  emulator.set_volume(Number($<HTMLInputElement>("volume").value));
+  emulator.set_volume(Number(volumeInput.value));
   updateVideoOptions();
   fitCanvas();
   message(restoredRoms.length
@@ -255,10 +300,9 @@ async function createEmulator(): Promise<void> {
 /** 論理解像度と表示領域から整数倍率を選び、1論理ピクセルを崩さず表示する。 */
 function fitCanvas(): void {
   if (!emulator || !emulatorReady) return;
-  const mode = $<HTMLSelectElement>("display-size").value;
+  const mode = displaySizeSelect.value;
   const nativeWidth = Math.max(1, emulator.screen_width());
   const nativeHeight = Math.max(1, emulator.screen_height());
-  const viewport = $<HTMLDivElement>("screen-viewport");
   let cssWidth = nativeWidth;
   let cssHeight = nativeHeight;
   if (mode === "768x512") {
@@ -267,15 +311,27 @@ function fitCanvas(): void {
   } else if (mode === "auto") {
     // Fractional stretchは1画素の幅を不均一にする。入る範囲の整数倍だけを使い、
     // 1倍未満になる狭い画面では縮小せずscrollできるようにする。
-    const scale = Math.max(1, Math.floor(viewport.clientWidth / nativeWidth));
+    const scale = Math.max(1, Math.floor(screenViewport.clientWidth / nativeWidth));
     cssWidth = nativeWidth * scale;
     cssHeight = nativeHeight * scale;
   }
   canvas.style.width = `${cssWidth}px`;
   canvas.style.height = `${cssHeight}px`;
-  const dpr = window.devicePixelRatio || 1;
-  const width = Math.max(1, Math.round(cssWidth * dpr));
-  const height = Math.max(1, Math.round(cssHeight * dpr));
+  // CRT効果が無効のときは最近傍整数倍拡大（CSS image-rendering: pixelated）に任せ、
+  // GPUサーフェスを論理解像度そのままに保つことでフラグメント処理とVRAM消費を最小化する。
+  let width: number;
+  let height: number;
+  if (crtInput.checked) {
+    const dpr = window.devicePixelRatio || 1;
+    width = Math.max(1, Math.round(cssWidth * dpr));
+    height = Math.max(1, Math.round(cssHeight * dpr));
+  } else if (mode === "768x512") {
+    width = 768;
+    height = 512;
+  } else {
+    width = nativeWidth;
+    height = nativeHeight;
+  }
   if (canvas.width !== width || canvas.height !== height) {
     canvas.width = width;
     canvas.height = height;
@@ -285,11 +341,12 @@ function fitCanvas(): void {
 
 /** 指定値を内部状態へ反映し、依存する設定や派生値も更新する。 */
 function updateVideoOptions(): void {
-  emulator?.set_video_options(
-    $<HTMLInputElement>("crt").checked,
-    Number($<HTMLInputElement>("scanline").value),
-    Number($<HTMLInputElement>("mask").value),
-    Number($<HTMLInputElement>("curvature").value),
+  if (!emulatorReady) return;
+  emulator.set_video_options(
+    crtInput.checked,
+    Number(scanlineInput.value),
+    Number(maskInput.value),
+    Number(curvatureInput.value),
   );
 }
 
@@ -300,10 +357,13 @@ function extension(name: string): string {
 
 /** 入力データを検証して読み込み、対応する実行状態へ反映する。 */
 async function loadFile(file: File, target: LoadTarget): Promise<void> {
+  if (!emulatorReady) return;
   const bytes = new Uint8Array(await file.arrayBuffer());
+  if (!emulatorReady) return;
   if (target === "state") {
     resetAudioBuffer();
     emulator.load_state(bytes);
+    fitCanvas();
     message(`保存状態を復元しました: ${file.name}`);
     return;
   }
@@ -324,7 +384,7 @@ async function loadFile(file: File, target: LoadTarget): Promise<void> {
     drive,
     format,
     bytes,
-    $<HTMLInputElement>("write-protect").checked,
+    writeProtectInput.checked,
   );
   $<HTMLSpanElement>(`${target}-name`).textContent = file.name;
   mountedNames.set(target, file.name);
@@ -340,6 +400,7 @@ function mediaTarget(target: LoadTarget): { kind: "floppy" | "hard-disk"; drive:
 
 /** 現在の状態を外部で扱える形式へ変換して出力する。 */
 function exportMounted(target: LoadTarget): void {
+  if (!emulatorReady) return;
   const { kind, drive } = mediaTarget(target);
   const bytes = emulator.export_media(kind, drive);
   const original = mountedNames.get(target) ?? `${target}.img`;
@@ -349,6 +410,7 @@ function exportMounted(target: LoadTarget): void {
 
 /** 対象を切り離し、保持していた媒体または入出力状態を更新する。 */
 function ejectMounted(target: LoadTarget): void {
+  if (!emulatorReady) return;
   const { kind, drive } = mediaTarget(target);
   emulator.eject_media(kind, drive);
   mountedNames.delete(target);
@@ -372,6 +434,7 @@ function inferTarget(file: File): LoadTarget {
 
 /** 対象機能の実行状態を切り替え、関連リソースを整合させる。 */
 async function startAudio(): Promise<void> {
+  if (!emulatorReady) return;
   if (!audioContext) {
     audioContext = new AudioContext({ sampleRate: 48_000, latencyHint: "interactive" });
     await audioContext.audioWorklet.addModule(`${import.meta.env.BASE_URL}audio-worklet.js`);
@@ -381,7 +444,8 @@ async function startAudio(): Promise<void> {
     audioNode.connect(gainNode).connect(audioContext.destination);
   }
   await audioContext.resume();
-  emulator.set_audio_enabled(true);
+  audioEnabled = true;
+  if (emulatorReady) emulator.set_audio_enabled(true);
   $<HTMLButtonElement>("audio").textContent = "音声有効";
 }
 
@@ -392,29 +456,55 @@ function resetAudioBuffer(): void {
 
 /** 対象機能の実行状態を切り替え、関連リソースを整合させる。 */
 async function enableMidi(): Promise<void> {
+  if (!emulatorReady) return;
   if (!("requestMIDIAccess" in navigator)) throw new Error("Web MIDIはこのブラウザで利用できません");
   const access = await navigator.requestMIDIAccess({ sysex: false });
   midiOutput = access.outputs.values().next().value;
   if (!midiOutput) throw new Error("MIDI出力が見つかりません");
-  emulator.set_midi_enabled(true);
+  if (emulatorReady) emulator.set_midi_enabled(true);
   $<HTMLButtonElement>("midi").textContent = midiOutput.name ?? "MIDI有効";
+}
+
+/** 接続中のゲームパッド数を最新値へ同期する。 */
+function refreshGamepadCount(): void {
+  if (!("getGamepads" in navigator)) {
+    connectedGamepadCount = 0;
+    return;
+  }
+  let count = 0;
+  for (const pad of navigator.getGamepads()) {
+    if (pad) count += 1;
+  }
+  connectedGamepadCount = count;
+  if (count === 0) {
+    releaseGamepad();
+    if (lastGamepadStatus !== "未接続") {
+      lastGamepadStatus = "未接続";
+      gamepadStatusSpan.textContent = "未接続";
+    }
+  }
 }
 
 /** 現在の状態を調べ、次の処理時点または利用可能な結果を返す。 */
 function pollGamepad(): void {
-  const pads = "getGamepads" in navigator ? [...navigator.getGamepads()] : [];
+  if (connectedGamepadCount === 0 || !("getGamepads" in navigator)) return;
+  const pads = navigator.getGamepads();
   const connected = gamepadController.poll(pads, {
-    index: $<HTMLSelectElement>("gamepad-index").value,
-    port: Number($<HTMLSelectElement>("gamepad-port").value),
-    deadzone: Number($<HTMLInputElement>("gamepad-deadzone").value),
-    buttons: $<HTMLInputElement>("gamepad-buttons").value,
+    index: gamepadIndexSelect.value,
+    port: Number(gamepadPortSelect.value),
+    deadzone: Number(gamepadDeadzoneInput.value),
+    buttons: gamepadButtonsInput.value,
   }, emulator);
-  $<HTMLSpanElement>("gamepad-status").textContent = connected ?? "未接続";
+  const label = connected ?? "未接続";
+  if (label !== lastGamepadStatus) {
+    lastGamepadStatus = label;
+    gamepadStatusSpan.textContent = label;
+  }
 }
 
 /** 入力イベントを処理し、対応するエミュレータ状態と外部出力を更新する。 */
 function releaseGamepad(): void {
-  gamepadController.release(emulator);
+  gamepadController.release(emulatorReady ? emulator : undefined);
 }
 
 /** 現在の状態を外部で扱える形式へ変換して出力する。 */
@@ -556,7 +646,7 @@ function restoreRange(id: string, value: unknown): void {
 
 /** ブラウザのkeydownをX68000スキャンコードへ変換して押下を通知する。 */
 function keyDown(event: KeyboardEvent): void {
-  if (document.activeElement !== canvas) return;
+  if (!emulatorReady || document.activeElement !== canvas) return;
   const scancode = pressedKeys.press(event.code, keyMap);
   if (scancode === undefined) return;
   event.preventDefault();
@@ -569,19 +659,19 @@ function keyUp(event: KeyboardEvent): void {
   const released = pressedKeys.release(event.code);
   if (released === undefined) return;
   event.preventDefault();
-  if (released.sendBreak) emulator.set_key(released.scancode, false);
+  if (emulatorReady && released.sendBreak) emulator.set_key(released.scancode, false);
 }
 
 /** 入力イベントを処理し、対応するエミュレータ状態と外部出力を更新する。 */
 function releaseAllKeys(): void {
   const scancodes = pressedKeys.drain();
-  if (emulator) for (const scancode of scancodes) emulator.set_key(scancode, false);
+  if (emulatorReady) for (const scancode of scancodes) emulator.set_key(scancode, false);
 }
 
 /** 入力イベントを処理し、対応するエミュレータ状態と外部出力を更新する。 */
 function releaseTransientInputs(): void {
   releaseAllKeys();
-  if (emulator) {
+  if (emulatorReady) {
     for (const button of pressedMouseButtons) emulator.set_mouse_button(button, false);
   }
   pressedMouseButtons.clear();
@@ -590,12 +680,16 @@ function releaseTransientInputs(): void {
 
 /** 関連コンポーネントを接続し、イベントやデータが伝達されるよう設定する。 */
 function wireUi(): void {
-  new ResizeObserver(fitCanvas).observe($<HTMLDivElement>("screen-viewport"));
+  new ResizeObserver(fitCanvas).observe(screenViewport);
+  window.addEventListener("gamepadconnected", refreshGamepadCount);
+  window.addEventListener("gamepaddisconnected", refreshGamepadCount);
+  refreshGamepadCount();
   model.addEventListener("change", () => {
     void saveSettings().catch(console.warn);
-    void createEmulator().catch(showError);
+    void scheduleCreateEmulator().catch(showError);
   });
   $<HTMLButtonElement>("reset").onclick = () => {
+    if (!emulatorReady) return;
     resetAudioBuffer();
     emulator.reset();
     message("リセットしました");
@@ -613,7 +707,7 @@ function wireUi(): void {
     $<HTMLSpanElement>("hdd0-name").textContent = "builtin-diagnostic.hdf";
     if (autoPauseAfterFirstFrame) {
       emulator.set_paused(false);
-      $<HTMLButtonElement>("pause").textContent = "一時停止";
+      pauseButton.textContent = "一時停止";
     }
     emulator.load_rom("ipl", createDiagnosticIpl(model.value as "x68000" | "xvi" | "x68030"));
     canvas.dataset.machineFrame = "0";
@@ -621,10 +715,11 @@ function wireUi(): void {
     message("再配布可能な合成診断IPL・XDFを起動しました");
   };
   $<HTMLButtonElement>("official-software").onclick = () => void bootOfficialHuman68k().catch(showError);
-  $<HTMLButtonElement>("pause").onclick = (event) => {
+  pauseButton.onclick = () => {
+    if (!emulatorReady) return;
     emulator.set_paused(!emulator.is_paused());
     if (emulator.is_paused()) resetAudioBuffer();
-    (event.currentTarget as HTMLButtonElement).textContent = emulator.is_paused() ? "再開" : "一時停止";
+    pauseButton.textContent = emulator.is_paused() ? "再開" : "一時停止";
   };
   $<HTMLButtonElement>("fullscreen").onclick = () => void canvas.requestFullscreen();
   document.querySelectorAll<HTMLButtonElement>("button[data-load]").forEach((button) => {
@@ -657,9 +752,14 @@ function wireUi(): void {
     const files = [...(event.dataTransfer?.files ?? [])];
     void files.reduce((promise, file) => promise.then(() => loadFile(file, inferTarget(file))), Promise.resolve()).catch(showError);
   });
-  canvas.addEventListener("mousemove", (event) => { if (document.pointerLockElement === canvas) emulator.set_mouse_delta(event.movementX, event.movementY); });
+  canvas.addEventListener("mousemove", (event) => {
+    if (emulatorReady && document.pointerLockElement === canvas) {
+      emulator.set_mouse_delta(event.movementX, event.movementY);
+    }
+  });
   canvas.addEventListener("mousedown", (event) => {
     canvas.focus();
+    if (!emulatorReady) return;
     const button = x68kMouseButton(event.button);
     if (button === undefined) return;
     pressedMouseButtons.add(button);
@@ -668,7 +768,7 @@ function wireUi(): void {
   window.addEventListener("mouseup", (event) => {
     const button = x68kMouseButton(event.button);
     if (button === undefined || !pressedMouseButtons.delete(button)) return;
-    emulator.set_mouse_button(button, false);
+    if (emulatorReady) emulator.set_mouse_button(button, false);
   });
   canvas.addEventListener("contextmenu", (event) => event.preventDefault());
   canvas.addEventListener("dblclick", () => void canvas.requestPointerLock());
@@ -680,12 +780,22 @@ function wireUi(): void {
   });
   $<HTMLButtonElement>("audio").onclick = () => void startAudio().catch(showError);
   $<HTMLButtonElement>("midi").onclick = () => void enableMidi().catch(showError);
-  $<HTMLInputElement>("volume").oninput = (event) => {
-    emulator.set_volume(Number((event.target as HTMLInputElement).value));
+  volumeInput.oninput = () => {
+    if (emulatorReady) emulator.set_volume(Number(volumeInput.value));
     void saveSettings().catch(console.warn);
   };
-  for (const id of ["crt", "scanline", "mask", "curvature"]) $<HTMLInputElement>(id).oninput = () => { updateVideoOptions(); void saveSettings().catch(console.warn); };
-  $<HTMLSelectElement>("display-size").onchange = () => {
+  crtInput.oninput = () => {
+    updateVideoOptions();
+    fitCanvas();
+    void saveSettings().catch(console.warn);
+  };
+  for (const input of [scanlineInput, maskInput, curvatureInput]) {
+    input.oninput = () => {
+      updateVideoOptions();
+      void saveSettings().catch(console.warn);
+    };
+  }
+  displaySizeSelect.onchange = () => {
     fitCanvas();
     void saveSettings().catch(console.warn);
   };
@@ -694,11 +804,11 @@ function wireUi(): void {
     releaseGamepad();
     void saveSettings().catch(console.warn);
   };
-  for (const id of ["gamepad-index", "gamepad-port"]) {
-    $<HTMLSelectElement>(id).onchange = updateGamepadSettings;
+  for (const select of [gamepadIndexSelect, gamepadPortSelect]) {
+    select.onchange = updateGamepadSettings;
   }
-  for (const id of ["gamepad-deadzone", "gamepad-buttons"]) {
-    $<HTMLInputElement>(id).oninput = () => {
+  for (const input of [gamepadDeadzoneInput, gamepadButtonsInput]) {
+    input.oninput = () => {
       releaseGamepad();
       void saveSettings().catch(console.warn);
     };
@@ -722,12 +832,33 @@ function wireUi(): void {
       .catch(showError);
   };
   /** UIで選択中の保存状態スロット番号を返す。 */
-  const stateSlot = () => $<HTMLSelectElement>("state-slot").value;
-  $<HTMLButtonElement>("save-state").onclick = () => void browserStore.put(`state:${model.value}:${stateSlot()}`, emulator.save_state()).then(() => message(`保存状態スロット${stateSlot()}へ保存しました`)).catch(showError);
-  $<HTMLButtonElement>("load-state").onclick = () => void browserStore.get(`state:${model.value}:${stateSlot()}`).then((state) => { if (!state) throw new Error("保存状態がありません"); resetAudioBuffer(); emulator.load_state(state); message(`保存状態スロット${stateSlot()}を復元しました`); }).catch(showError);
-  $<HTMLButtonElement>("export-state").onclick = () => download(`wasm-68k-${model.value}.x68state`, emulator.save_state());
+  const stateSlot = () => stateSlotSelect.value;
+  $<HTMLButtonElement>("save-state").onclick = () => {
+    if (!emulatorReady) return;
+    void browserStore.put(`state:${model.value}:${stateSlot()}`, emulator.save_state())
+      .then(() => message(`保存状態スロット${stateSlot()}へ保存しました`))
+      .catch(showError);
+  };
+  $<HTMLButtonElement>("load-state").onclick = () => {
+    if (!emulatorReady) return;
+    void browserStore.get(`state:${model.value}:${stateSlot()}`).then((state) => {
+      if (!state) throw new Error("保存状態がありません");
+      if (!emulatorReady) return;
+      resetAudioBuffer();
+      emulator.load_state(state);
+      fitCanvas();
+      message(`保存状態スロット${stateSlot()}を復元しました`);
+    }).catch(showError);
+  };
+  $<HTMLButtonElement>("export-state").onclick = () => {
+    if (!emulatorReady) return;
+    download(`wasm-68k-${model.value}.x68state`, emulator.save_state());
+  };
   $<HTMLButtonElement>("import-state").onclick = () => { loadTarget = "state"; picker.accept = ".x68state"; picker.click(); };
-  $<HTMLButtonElement>("diagnostics").onclick = () => download("wasm-68k-diagnostics.json", emulator.diagnostics(), "application/json");
+  $<HTMLButtonElement>("diagnostics").onclick = () => {
+    if (!emulatorReady) return;
+    download("wasm-68k-diagnostics.json", emulator.diagnostics(), "application/json");
+  };
 }
 
 /** 現在の状態や結果を利用者向けの診断情報として提示する。 */
@@ -738,11 +869,7 @@ function showError(error: unknown): void {
 
 /** ブラウザの描画時刻に合わせてエミュレーション・映像・音声・入力を更新する。 */
 function animate(timestamp: number): void {
-  if (!emulatorReady) {
-    requestAnimationFrame(animate);
-    return;
-  }
-  if (assetLoadInProgress) {
+  if (!emulatorReady || assetLoadInProgress || document.hidden) {
     requestAnimationFrame(animate);
     return;
   }
@@ -751,34 +878,45 @@ function animate(timestamp: number): void {
     requestAnimationFrame(animate);
     return;
   }
-  canvas.dataset.machineFrame = String(emulator.frame_number());
-  const screenSize = `${emulator.screen_width()}x${emulator.screen_height()}`;
-  if (screenSize !== lastScreenSize) {
-    lastScreenSize = screenSize;
+  const frameNumber = emulator.frame_number();
+  canvas.dataset.machineFrame = String(frameNumber);
+  const screenWidth = emulator.screen_width();
+  const screenHeight = emulator.screen_height();
+  if (screenWidth !== lastScreenWidth || screenHeight !== lastScreenHeight) {
+    lastScreenWidth = screenWidth;
+    lastScreenHeight = screenHeight;
     fitCanvas();
   }
-  if (autoPauseAfterFirstFrame && emulator.frame_number() >= 1 && !emulator.is_paused()) {
+  if (autoPauseAfterFirstFrame && frameNumber >= 1n && !emulator.is_paused()) {
     emulator.set_paused(true);
     resetAudioBuffer();
-    $<HTMLButtonElement>("pause").textContent = "再開";
+    pauseButton.textContent = "再開";
   }
-  pollGamepad();
-  const samples = emulator.drain_audio();
-  if (samples.length && audioNode) audioNode.port.postMessage(samples, [samples.buffer]);
-  const midi = emulator.drain_midi();
-  if (midi.length && midiOutput) {
-    for (const messageBytes of midiParser.push(midi)) {
-      try {
-        midiOutput.send(messageBytes);
-      } catch (error) {
-        // デバイス切断や権限変更でもエミュレーション自体は継続する。
-        console.warn("MIDI output failed", error);
+  if (connectedGamepadCount > 0) pollGamepad();
+  if (audioEnabled && audioNode) {
+    const samples = emulator.drain_audio();
+    if (samples.length) audioNode.port.postMessage(samples, [samples.buffer]);
+  }
+  if (midiOutput) {
+    const midi = emulator.drain_midi();
+    if (midi.length) {
+      for (const messageBytes of midiParser.push(midi)) {
+        try {
+          midiOutput.send(messageBytes);
+        } catch (error) {
+          // デバイス切断や権限変更でもエミュレーション自体は継続する。
+          console.warn("MIDI output failed", error);
+        }
       }
     }
   }
   uiFrames += 1;
   if (uiFrames % 300 === 0) {
-    void browserStore.put(`sram:${activeModel}`, emulator.export_sram()).catch(console.warn);
+    const sramRev = emulator.sram_revision();
+    if (sramRev !== lastSavedSramRevision) {
+      lastSavedSramRevision = sramRev;
+      void browserStore.put(`sram:${activeModel}`, emulator.export_sram()).catch(console.warn);
+    }
   }
   requestAnimationFrame(animate);
 }
@@ -792,7 +930,7 @@ async function main(): Promise<void> {
     model.value = requestedModel;
   }
   wireUi();
-  await createEmulator();
+  await scheduleCreateEmulator();
   requestAnimationFrame(animate);
 }
 

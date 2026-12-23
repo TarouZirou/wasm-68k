@@ -223,6 +223,8 @@ struct App {
     next_frame: Instant,
     keyboard: KeyboardState,
     pressed_mouse_buttons: HashSet<u8>,
+    rendered_revision: u64,
+    needs_redraw: bool,
 }
 
 impl App {
@@ -288,6 +290,7 @@ impl ApplicationHandler for App {
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.resize(size.width, size.height);
+                    self.needs_redraw = true;
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -300,11 +303,34 @@ impl ApplicationHandler for App {
                 if let Some(output) = &mut self.midi {
                     output.send(midi);
                 }
-                let (width, height) = self.machine.screen_dimensions();
-                if let Some(renderer) = &mut self.renderer
-                    && let Err(error) = renderer.render(self.machine.framebuffer(), width, height)
-                {
-                    log::error!("render error: {error:#}");
+                let revision = self.machine.framebuffer_revision();
+                if self.needs_redraw || revision != self.rendered_revision {
+                    let upload_needed = revision != self.rendered_revision;
+                    let dirty_y =
+                        if upload_needed && self.rendered_revision.wrapping_add(1) == revision {
+                            self.machine.framebuffer_dirty_y()
+                        } else {
+                            None
+                        };
+                    let (width, height) = self.machine.screen_dimensions();
+                    if let Some(renderer) = &mut self.renderer {
+                        match renderer.render_region(
+                            self.machine.framebuffer(),
+                            width,
+                            height,
+                            dirty_y,
+                            upload_needed,
+                        ) {
+                            Ok(true) => {
+                                self.rendered_revision = revision;
+                                self.needs_redraw = false;
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                log::error!("render error: {error:#}");
+                            }
+                        }
+                    }
                 }
                 const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 60);
                 self.next_frame += FRAME;
@@ -414,6 +440,8 @@ fn main() -> anyhow::Result<()> {
         next_frame: Instant::now(),
         keyboard: KeyboardState::default(),
         pressed_mouse_buttons: HashSet::new(),
+        rendered_revision: u64::MAX,
+        needs_redraw: true,
     };
     event_loop.run_app(&mut app)?;
     Ok(())

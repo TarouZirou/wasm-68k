@@ -26,6 +26,18 @@ pub(crate) struct StatePayload {
     pub paused: bool,
 }
 
+/// `Bus` をクローンせずにゼロコピーでシリアライズするための借用ペイロード。
+#[derive(Serialize)]
+pub(crate) struct StatePayloadRef<'a> {
+    pub cpu: CpuSnapshot,
+    pub bus: &'a Bus,
+    pub frame_count: u64,
+    pub audio_remainder: u32,
+    pub cycle_remainder: u32,
+    pub cpu_cycle_debt: u32,
+    pub paused: bool,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct CpuSnapshot {
     dar: [u32; 16],
@@ -210,7 +222,7 @@ impl CpuSnapshot {
 
 /// 現在の状態を外部で扱える形式へ変換して出力する。
 pub(crate) fn encode(
-    payload: &StatePayload,
+    payload: &StatePayloadRef<'_>,
     model: MachineModel,
     content: &[(String, [u8; 32])],
 ) -> Result<Vec<u8>, MachineError> {

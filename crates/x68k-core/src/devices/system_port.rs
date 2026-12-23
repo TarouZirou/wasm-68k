@@ -66,8 +66,15 @@ impl SystemPort {
     }
 
     /// 機種・アドレス・アクセス幅に対応する追加バスクロック数を返す。
+    #[inline]
     pub(crate) fn memory_wait(&self, rom: bool) -> u32 {
         u32::from(if rom { self.rom_wait } else { self.ram_wait })
+    }
+
+    /// RAMまたはROMに1クロック以上のウェイトが設定されているかを返す。
+    #[inline]
+    pub(crate) fn has_memory_wait(&self) -> bool {
+        (self.ram_wait | self.rom_wait) != 0
     }
 
     /// bit 3 はキーボードから本体へのデータ送信許可。

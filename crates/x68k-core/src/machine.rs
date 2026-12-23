@@ -1,11 +1,11 @@
 //! CPU、バス、映像、音声を統合するX68000マシン。
 
-use m68k::{AddressBus, CpuCore, CpuType, HleHandler, StepResult};
+use m68k::{AddressBus, CpuCore, CpuType, HleHandler, NoOpHleHandler, StepResult};
 use sha2::{Digest, Sha256};
 
 use crate::bus::Bus;
 use crate::media::MediaImage;
-use crate::state::{self, CpuSnapshot, StatePayload};
+use crate::state::{self, CpuSnapshot, StatePayloadRef};
 use crate::{
     DriveId, FrameResult, InputEvent, MAX_SCREEN_HEIGHT, MAX_SCREEN_WIDTH, MachineConfig,
     MachineError, MachineModel, MediaFormat, RomKind, VideoOptions,
@@ -22,6 +22,8 @@ pub struct Machine {
     framebuffer: Vec<u16>,
     /// hostへ公開したGRBi内容または論理解像度が変わるたびに増える世代番号。
     framebuffer_revision: u64,
+    /// 直前の世代更新で変化したY行範囲 `[y_min, y_max]`（部分テクスチャ転送用）。
+    framebuffer_dirty_y: Option<(u32, u32)>,
     audio: Vec<f32>,
     audio_remainder: u32,
     cycle_remainder: u32,
@@ -95,8 +97,9 @@ impl Machine {
             bus: Bus::new(&config, config.ram_bytes),
             config,
             cpu,
-            framebuffer: vec![0; (MAX_SCREEN_WIDTH * MAX_SCREEN_HEIGHT) as usize],
+            framebuffer: vec![0; (DEFAULT_WIDTH * DEFAULT_HEIGHT) as usize],
             framebuffer_revision: 0,
+            framebuffer_dirty_y: Some((0, DEFAULT_HEIGHT - 1)),
             audio: Vec::new(),
             audio_remainder: 0,
             cycle_remainder: 0,
@@ -125,6 +128,16 @@ impl Machine {
     /// hostが同一frameのGPU再転送を省くためのフレームバッファ世代を返す。
     pub fn framebuffer_revision(&self) -> u64 {
         self.framebuffer_revision
+    }
+
+    /// 直前のフレームバッファ世代更新で変化したY行範囲 `[y_min, y_max]` を返す。
+    pub fn framebuffer_dirty_y(&self) -> Option<(u32, u32)> {
+        self.framebuffer_dirty_y
+    }
+
+    /// SRAMの内容が書き換わるたびに増える世代番号を返す。
+    pub fn sram_revision(&self) -> u64 {
+        self.bus.sram_revision()
     }
 
     /// 現在のCRTC論理解像度を幅と高さの組で返す。
@@ -392,7 +405,12 @@ impl Machine {
         let (width, height) = self.bus.screen_dimensions();
         self.width = width.clamp(1, MAX_SCREEN_WIDTH);
         self.height = height.clamp(1, MAX_SCREEN_HEIGHT);
-        self.framebuffer.fill(0);
+        let len = (self.width * self.height) as usize;
+        if self.framebuffer.len() < len {
+            self.framebuffer.resize(len, 0);
+        }
+        self.framebuffer[..len].fill(0);
+        self.framebuffer_dirty_y = Some((0, self.height.saturating_sub(1)));
         self.framebuffer_revision = self.framebuffer_revision.wrapping_add(1);
     }
 
@@ -481,26 +499,46 @@ impl Machine {
                         // supervisor遷移をBusの保護領域判定へ即時反映するため、
                         // 命令境界ごとに状態を同期する。
                         let mut executed = 0u32;
-                        let mut ignored_trap = None;
-                        while executed < slice {
-                            self.bus.set_audio_instruction_offset(executed);
-                            let irq = self.bus.pending_irq();
-                            self.cpu.set_irq(irq);
-                            self.bus.set_supervisor(self.cpu.is_supervisor());
-                            let last_trap = if self.trace_cpu_traps {
-                                &mut self.last_cpu_trap
-                            } else {
-                                &mut ignored_trap
-                            };
-                            let mut recorder = TrapRecorder { last: last_trap };
-                            match self.cpu.step_with_hle_handler(&mut self.bus, &mut recorder) {
-                                StepResult::Ok { cycles } => {
-                                    executed = executed.saturating_add(cycles.max(1) as u32);
+                        let audio_enabled = self.audio_output_enabled;
+                        if self.trace_cpu_traps {
+                            while executed < slice {
+                                if audio_enabled {
+                                    self.bus.set_audio_instruction_offset(executed);
                                 }
-                                StepResult::Stopped => {
-                                    executed = slice;
+                                let irq = self.bus.pending_irq_cached();
+                                self.cpu.set_irq(irq);
+                                self.bus.set_supervisor(self.cpu.is_supervisor());
+                                let mut recorder = TrapRecorder {
+                                    last: &mut self.last_cpu_trap,
+                                };
+                                match self.cpu.step_with_hle_handler(&mut self.bus, &mut recorder) {
+                                    StepResult::Ok { cycles } => {
+                                        executed = executed.saturating_add(cycles.max(1) as u32);
+                                    }
+                                    StepResult::Stopped => {
+                                        executed = slice;
+                                    }
+                                    _ => unreachable!("HLE handler returns real exceptions"),
                                 }
-                                _ => unreachable!("HLE handler returns real exceptions"),
+                            }
+                        } else {
+                            let mut noop = NoOpHleHandler;
+                            while executed < slice {
+                                if audio_enabled {
+                                    self.bus.set_audio_instruction_offset(executed);
+                                }
+                                let irq = self.bus.pending_irq_cached();
+                                self.cpu.set_irq(irq);
+                                self.bus.set_supervisor(self.cpu.is_supervisor());
+                                match self.cpu.step_with_hle_handler(&mut self.bus, &mut noop) {
+                                    StepResult::Ok { cycles } => {
+                                        executed = executed.saturating_add(cycles.max(1) as u32);
+                                    }
+                                    StepResult::Stopped => {
+                                        executed = slice;
+                                    }
+                                    _ => unreachable!("HLE handler returns real exceptions"),
+                                }
                             }
                         }
                         executed
@@ -511,15 +549,20 @@ impl Machine {
                     // CRTCが可視領域を走査し終えた瞬間のframeだけを公開する。
                     // この後のVBlank/raster IRQでsprite tableが書換え途中になっても、
                     // hostが次に表示するscanoutへ混入させない。
-                    if let Some((width, height, pixels_changed)) =
-                        self.bus.take_scanout(&mut self.framebuffer)
+                    if let Some((width, height, dirty_y)) = self
+                        .bus
+                        .take_scanout(&mut self.framebuffer, (self.width, self.height))
                     {
                         let width = width.clamp(1, MAX_SCREEN_WIDTH);
                         let height = height.clamp(1, MAX_SCREEN_HEIGHT);
                         let dimensions_changed = (self.width, self.height) != (width, height);
                         self.width = width;
                         self.height = height;
-                        if pixels_changed || dimensions_changed {
+                        if dimensions_changed {
+                            self.framebuffer_dirty_y = Some((0, height.saturating_sub(1)));
+                            self.framebuffer_revision = self.framebuffer_revision.wrapping_add(1);
+                        } else if let Some(range) = dirty_y {
+                            self.framebuffer_dirty_y = Some(range);
                             self.framebuffer_revision = self.framebuffer_revision.wrapping_add(1);
                         }
                     }
@@ -538,7 +581,11 @@ impl Machine {
                 let (width, height) = self.bus.screen_dimensions();
                 self.width = width.clamp(1, MAX_SCREEN_WIDTH);
                 self.height = height.clamp(1, MAX_SCREEN_HEIGHT);
-                self.framebuffer[..(self.width * self.height) as usize].fill(0);
+                let len = (self.width * self.height) as usize;
+                if self.framebuffer.len() < len {
+                    self.framebuffer.resize(len, 0);
+                }
+                self.framebuffer[..len].fill(0);
             }
             self.bus
                 .generate_audio(output_audio_frames, &mut self.audio);
@@ -555,6 +602,16 @@ impl Machine {
     /// 蓄積済みの状態またはデータを取り出し、処理済みとして整理する。
     pub fn drain_audio(&mut self) -> Vec<f32> {
         std::mem::take(&mut self.audio)
+    }
+
+    /// 蓄積済みPCMサンプルをスライスとして参照し、呼び出し後に破棄するゼロアロケーション経路。
+    pub fn audio_samples(&self) -> &[f32] {
+        &self.audio
+    }
+
+    /// 消費済みのPCMバッファをクリアする（確保済み容量は維持）。
+    pub fn clear_audio(&mut self) {
+        self.audio.clear();
     }
 
     /// 蓄積済みの状態またはデータを取り出し、処理済みとして整理する。
@@ -576,6 +633,7 @@ impl Machine {
             )));
         }
         self.bus.sram.copy_from_slice(bytes);
+        self.bus.bump_sram_revision();
         Ok(())
     }
 
@@ -591,9 +649,9 @@ impl Machine {
 
     /// 現在の状態を外部で扱える形式へ変換して出力する。
     pub fn save_state(&self) -> Result<Vec<u8>, MachineError> {
-        let payload = StatePayload {
+        let payload = StatePayloadRef {
             cpu: CpuSnapshot::capture(&self.cpu),
-            bus: self.bus.clone(),
+            bus: &self.bus,
             frame_count: self.frame_count,
             audio_remainder: self.audio_remainder,
             cycle_remainder: self.cycle_remainder,
@@ -620,12 +678,17 @@ impl Machine {
         let (width, height) = self.bus.screen_dimensions();
         self.width = width.clamp(1, MAX_SCREEN_WIDTH);
         self.height = height.clamp(1, MAX_SCREEN_HEIGHT);
+        let len = (self.width * self.height) as usize;
+        if self.framebuffer.len() < len {
+            self.framebuffer.resize(len, 0);
+        }
         self.bus.render_frame(
-            &mut self.framebuffer[..(self.width * self.height) as usize],
+            &mut self.framebuffer[..len],
             self.width,
             self.height,
             self.frame_count,
         );
+        self.framebuffer_dirty_y = Some((0, self.height.saturating_sub(1)));
         self.framebuffer_revision = self.framebuffer_revision.wrapping_add(1);
         Ok(())
     }

@@ -1,83 +1,107 @@
+// 固定サイズ・ゼロアロケーションのステレオPCMリングバッファ。
+// 16,384フレーム（約341ms @ 48kHz）を事前確保し、音声スレッド上のGC停止を防ぐ。
+const RING_FRAMES = 16_384;
+const RING_MASK = RING_FRAMES - 1;
+const MAX_QUEUED_FRAMES = 9_600;
+const PREBUFFER_FRAMES = 2_400;
+
 class X68kAudioProcessor extends AudioWorkletProcessor {
-  /** PCMキューを初期化し、MessagePortから届くステレオブロックの受信処理を登録する。 */
+  /** PCMリングバッファを初期化し、MessagePortから届くステレオブロックの受信処理を登録する。 */
   constructor() {
     super();
-    this.queue = [];
-    this.head = 0;
-    this.offset = 0;
+    this.left = new Float32Array(RING_FRAMES);
+    this.right = new Float32Array(RING_FRAMES);
+    this.readIndex = 0;
+    this.writeIndex = 0;
     this.queuedFrames = 0;
     this.playing = false;
-    // メインスレッドから届いたPCMまたはリセット要求を音声スレッドのキューへ反映する。
+
+    // メインスレッドから届いたPCMまたはリセット要求を音声スレッドのリングバッファへ反映する。
     this.port.onmessage = (event) => {
-      if (event.data?.type === "reset") {
+      const data = event.data;
+      if (data && data.type === "reset") {
         this.resetQueue();
         return;
       }
-      if (!(event.data instanceof Float32Array) || event.data.length < 2) return;
-      this.queue.push(event.data);
-      this.queuedFrames += Math.floor(event.data.length / 2);
+      if (!(data instanceof Float32Array) || data.length < 2) return;
+      const incomingFrames = data.length >> 1;
+
+      // 1チャンクがリング容量を超える極端な場合は末尾だけを取り込む。
+      let srcStart = 0;
+      let framesToWrite = incomingFrames;
+      if (framesToWrite > RING_FRAMES) {
+        srcStart = (framesToWrite - RING_FRAMES) << 1;
+        framesToWrite = RING_FRAMES;
+      }
+
+      // 空き容量が不足する場合は古い未再生フレームを先に捨てる。
+      const overflowRing = this.queuedFrames + framesToWrite - RING_FRAMES;
+      if (overflowRing > 0) {
+        this.readIndex = (this.readIndex + overflowRing) & RING_MASK;
+        this.queuedFrames -= overflowRing;
+      }
+
+      let write = this.writeIndex;
+      for (let i = 0, src = srcStart; i < framesToWrite; i += 1, src += 2) {
+        this.left[write] = data[src];
+        this.right[write] = data[src + 1];
+        write = (write + 1) & RING_MASK;
+      }
+      this.writeIndex = write;
+      this.queuedFrames += framesToWrite;
+
       // AudioContext停止中に古い音が無制限に溜まった場合は、200ms以内へ
       // 追い付かせる。通常再生中はproducer/consumerとも48kHzなので通らない。
-      while (this.queuedFrames > 9_600 && this.head < this.queue.length - 1) {
-        const block = this.queue[this.head];
-        this.queuedFrames -= Math.floor((block.length - this.offset) / 2);
-        this.head += 1;
-        this.offset = 0;
+      if (this.queuedFrames > MAX_QUEUED_FRAMES) {
+        const drop = this.queuedFrames - MAX_QUEUED_FRAMES;
+        this.readIndex = (this.readIndex + drop) & RING_MASK;
+        this.queuedFrames -= drop;
       }
     };
   }
 
   /** 未再生PCMを破棄し、再バッファ開始前の無音状態へ戻す。 */
   resetQueue() {
-    this.queue = [];
-    this.head = 0;
-    this.offset = 0;
+    this.readIndex = 0;
+    this.writeIndex = 0;
     this.queuedFrames = 0;
     this.playing = false;
-  }
-
-  /** 消費済みPCMブロックをまとめて除去し、キューの増大を抑える。 */
-  compactQueue() {
-    if (this.head >= 32) {
-      this.queue = this.queue.slice(this.head);
-      this.head = 0;
-    }
   }
 
   /** AudioWorkletの出力周期ごとにPCMを左右チャンネルへ供給する。 */
   process(_inputs, outputs) {
     const output = outputs[0];
     if (!output || output.length < 2) return true;
-    output[0].fill(0);
-    output[1].fill(0);
+    const outLeft = output[0];
+    const outRight = output[1];
+    const frames = outLeft.length;
 
     // 3 emulation frames（約50ms）を先に確保し、RAFやGCの短い揺れを
     // AudioWorkletの128-frame周期へ露出させない。
     if (!this.playing) {
-      if (this.queuedFrames < 2_400) return true;
+      if (this.queuedFrames < PREBUFFER_FRAMES) {
+        outLeft.fill(0);
+        outRight.fill(0);
+        return true;
+      }
       this.playing = true;
     }
 
-    for (let frame = 0; frame < output[0].length; frame += 1) {
-      while (this.head < this.queue.length && this.offset >= this.queue[this.head].length) {
-        this.head += 1;
-        this.offset = 0;
-      }
-      const block = this.queue[this.head];
-      if (!block) {
-        // 空の間にoffsetを増やすと、次に届くblockまで消費済み扱いで
-        // 捨て続けてしまう。無音化して再バッファし、次のblockは先頭から読む。
-        this.playing = false;
-        this.offset = 0;
-        this.compactQueue();
-        break;
-      }
-      output[0][frame] = block[this.offset] ?? 0;
-      output[1][frame] = block[this.offset + 1] ?? 0;
-      this.offset += 2;
-      this.queuedFrames -= 1;
+    const available = this.queuedFrames < frames ? this.queuedFrames : frames;
+    let read = this.readIndex;
+    for (let i = 0; i < available; i += 1) {
+      outLeft[i] = this.left[read];
+      outRight[i] = this.right[read];
+      read = (read + 1) & RING_MASK;
     }
-    this.compactQueue();
+    this.readIndex = read;
+    this.queuedFrames -= available;
+
+    if (available < frames) {
+      outLeft.fill(0, available);
+      outRight.fill(0, available);
+      this.playing = false;
+    }
     return true;
   }
 }

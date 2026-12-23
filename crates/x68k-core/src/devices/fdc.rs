@@ -257,7 +257,13 @@ impl Fdc {
                 {
                     self.queue_result(0x40, 0x02, 0);
                 } else {
-                    self.expected_write_data = size * self.transfer_sector_count();
+                    let count = self.transfer_sector_count();
+                    let Some(total) = size.checked_mul(count).filter(|&n| n > 0 && n <= 256 * 1024)
+                    else {
+                        self.queue_result(0x40, 0x04, 0);
+                        return;
+                    };
+                    self.expected_write_data = total;
                     self.write_data.clear();
                 }
             }
@@ -307,8 +313,17 @@ impl Fdc {
                 self.irq_pending = true;
             }
             17 | 25 | 29 => {
-                self.expected_write_data = self.sector_size() * self.transfer_sector_count();
-                self.write_data.clear();
+                let count = self.transfer_sector_count();
+                if let Some(total) = self
+                    .sector_size()
+                    .checked_mul(count)
+                    .filter(|&n| n > 0 && n <= 256 * 1024)
+                {
+                    self.expected_write_data = total;
+                    self.write_data.clear();
+                } else {
+                    self.queue_result(0x40, 0x04, 0);
+                }
             }
             _ => self.output.push_back(0x80),
         }
@@ -420,11 +435,20 @@ impl Fdc {
         let mut success = true;
         let mut last = [0; 4];
         if let Some(image) = media.get_mut(&DriveId::Floppy(drive)) {
+            let mut sector_buf = Vec::new();
             for id in self.write_data.chunks_exact(4) {
                 last.copy_from_slice(id);
-                let size = 128usize.checked_shl(u32::from(id[3])).unwrap_or(0);
-                success &=
-                    size != 0 && image.write_sector(id[0], id[1], id[2], id[3], &vec![fill; size]);
+                // uPD72065のNは0..=7（最大16KiB）。不正な大きい値での巨大確保を防ぐ。
+                let size = (id[3] <= 7)
+                    .then(|| 128usize << u32::from(id[3]))
+                    .unwrap_or(0);
+                if size == 0 {
+                    success = false;
+                    continue;
+                }
+                sector_buf.clear();
+                sector_buf.resize(size, fill);
+                success &= image.write_sector(id[0], id[1], id[2], id[3], &sector_buf);
             }
         } else {
             success = false;
@@ -500,12 +524,13 @@ impl Fdc {
 
     /// 現在の状態または入力から `sector_size` に対応する値を算出し、副作用なく返す。
     fn sector_size(&self) -> usize {
-        if self.parameter(4) == 0 {
+        let code = self.parameter(4);
+        if code == 0 {
             usize::from(self.parameter(7).max(1))
+        } else if code <= 7 {
+            128usize << u32::from(code)
         } else {
-            128usize
-                .checked_shl(u32::from(self.parameter(4)))
-                .unwrap_or(0)
+            0
         }
     }
 
@@ -725,5 +750,19 @@ mod tests {
         assert_eq!(fdc.read(3, &media) & 0x40, 0x40);
         assert_eq!(fdc.read(3, &media), 0x20);
         assert_eq!(fdc.read(3, &media), 0x20);
+    }
+
+    #[test]
+    /// `oversized_sector_size_code_is_rejected_without_allocating` が想定する振る舞いを満たすことを検証する。
+    fn oversized_sector_size_code_is_rejected_without_allocating() {
+        let mut media = BTreeMap::from([(
+            DriveId::Floppy(0),
+            MediaImage::parse(MediaFormat::Xdf, &vec![0; 77 * 2 * 8 * 1024], false).unwrap(),
+        )]);
+        let mut fdc = Fdc::default();
+        // WRITE DATA with invalid sector size code N=20 (would be 128 MiB unchecked).
+        command(&mut fdc, &mut media, &[0x05, 0, 0, 0, 1, 20, 1, 0x1b, 0xff]);
+        assert_eq!(fdc.expected_write_data, 0);
+        assert_eq!(fdc.read(3, &media) & 0x40, 0x40);
     }
 }

@@ -113,9 +113,17 @@ impl GraphicVram {
     }
 
     /// 入力値を `word` に対応する内部表現へ変換して返す。
+    #[inline]
     pub(crate) fn word(&self, x: u32, y: u32) -> (u8, u8) {
         let offset = (((y & 511) * 512 + (x & 511)) * 2) as usize;
         (self.bytes[offset], self.bytes[offset + 1])
+    }
+
+    /// 指定Y座標（512行ラップ済み）の1024バイト行スライスを返す。
+    #[inline]
+    pub(crate) fn row(&self, y: u32) -> &[u8] {
+        let start = ((y & 511) as usize) * 1024;
+        &self.bytes[start..start + 1024]
     }
 
     /// CRTC高速クリア領域のVRAMをハードウェア指定値で消去する。
@@ -126,14 +134,32 @@ impl GraphicVram {
         width: u32,
         height: u32,
     ) {
-        for y in 0..height.min(512) {
-            for x in 0..width.min(512) {
-                let offset = ((((y + u32::from(scroll[1])) & 511) * 512
-                    + ((x + u32::from(scroll[0])) & 511))
-                    * 2) as usize;
-                let value =
-                    u16::from_le_bytes([self.bytes[offset], self.bytes[offset + 1]]) & retain_mask;
-                self.bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        let w = width.min(512) as usize;
+        let h = height.min(512);
+        let sx = (scroll[0] & 511) as usize;
+        let sy = u32::from(scroll[1]);
+        let [mask_lo, mask_hi] = retain_mask.to_le_bytes();
+        let first_len = w.min(512 - sx);
+        let wrap_len = w - first_len;
+        for y in 0..h {
+            let row_start = (((y + sy) & 511) as usize) * 1024;
+            let row = &mut self.bytes[row_start..row_start + 1024];
+            if retain_mask == 0 {
+                row[sx * 2..(sx + first_len) * 2].fill(0);
+                if wrap_len != 0 {
+                    row[..wrap_len * 2].fill(0);
+                }
+            } else {
+                for pair in row[sx * 2..(sx + first_len) * 2].chunks_exact_mut(2) {
+                    pair[0] &= mask_lo;
+                    pair[1] &= mask_hi;
+                }
+                if wrap_len != 0 {
+                    for pair in row[..wrap_len * 2].chunks_exact_mut(2) {
+                        pair[0] &= mask_lo;
+                        pair[1] &= mask_hi;
+                    }
+                }
             }
         }
     }

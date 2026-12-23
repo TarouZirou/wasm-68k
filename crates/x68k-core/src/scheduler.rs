@@ -1,7 +1,5 @@
 //! CPUサイクルを基準に周辺イベントを決定論的に配送するスケジューラ。
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,7 +15,9 @@ pub(crate) struct Scheduler {
     lines_per_frame: u16,
     high_resolution: bool,
     line_phase: u64,
-    events: BTreeMap<u64, Vec<Event>>,
+    next_hsync: u64,
+    next_scanline: u64,
+    hsync_pending: bool,
 }
 
 impl Scheduler {
@@ -29,7 +29,9 @@ impl Scheduler {
             lines_per_frame: 568,
             high_resolution: false,
             line_phase: 0,
-            events: BTreeMap::new(),
+            next_hsync: 0,
+            next_scanline: 0,
+            hsync_pending: true,
         };
         scheduler.schedule_line_events(0);
         scheduler
@@ -40,43 +42,63 @@ impl Scheduler {
         *self = Self::new(self.clock_hz);
     }
 
+    /// スケジューラ時計だけを `cycles` 分進める。後続の [`pop_due_event`](Self::pop_due_event) で
+    /// 期限到達イベントをヒープ確保なしで順次取り出す。
+    #[inline]
+    pub(crate) fn advance_clock(&mut self, cycles: u32) {
+        self.now = self.now.saturating_add(u64::from(cycles));
+    }
+
+    /// 現在時刻までに期限到達した次のイベントを1つ取り出す。
+    #[inline]
+    pub(crate) fn pop_due_event(&mut self) -> Option<Event> {
+        if self.hsync_pending {
+            if self.next_hsync <= self.now {
+                self.hsync_pending = false;
+                return Some(Event::HorizontalSync);
+            }
+            return None;
+        }
+        if self.next_scanline <= self.now {
+            let at = self.next_scanline;
+            self.schedule_line_events(at);
+            return Some(Event::Scanline);
+        }
+        None
+    }
+
+    #[cfg(test)]
     /// 指定された時間またはクロック分だけ状態機械を進め、発生した事象を処理する。
     pub(crate) fn advance(&mut self, cycles: u32) -> Vec<Event> {
-        self.now = self.now.saturating_add(u64::from(cycles));
         let mut due = Vec::new();
-        while let Some((&at, _)) = self.events.first_key_value() {
-            if at > self.now {
-                break;
-            }
-            let events = self.events.remove(&at).unwrap_or_default();
-            for event in events {
-                if event == Event::Scanline {
-                    self.schedule_line_events(at);
-                }
-                due.push(event);
-            }
+        self.advance_clock(cycles);
+        while let Some(event) = self.pop_due_event() {
+            due.push(event);
         }
         due
     }
 
     /// 次のデバイスイベント境界までのCPUサイクル数。
     /// CPUはこの境界を越えない予算で実行し、イベント後のIRQを次命令へ反映する。
+    #[inline]
     pub(crate) fn cycles_until_next_event(&self) -> u32 {
-        self.events
-            .first_key_value()
-            .map(|(&at, _)| at.saturating_sub(self.now).clamp(1, u64::from(u32::MAX)) as u32)
-            .unwrap_or(u32::MAX)
+        let next_at = if self.hsync_pending {
+            self.next_hsync
+        } else {
+            self.next_scanline
+        };
+        next_at
+            .saturating_sub(self.now)
+            .clamp(1, u64::from(u32::MAX)) as u32
     }
 
     /// MFP GPIP bit 7へ入力する水平同期レベル。
     ///
     /// 次のイベントが同期パルス開始なら現在はhigh、走査線終端なら現在はlow。
     /// イベント境界でCPU実行を区切るため、guestのbusy loopからも両edgeを観測できる。
+    #[inline]
     pub(crate) fn horizontal_sync_high(&self) -> bool {
-        self.events
-            .first_key_value()
-            .and_then(|(_, events)| events.first())
-            .is_none_or(|event| *event == Event::HorizontalSync)
+        self.hsync_pending
     }
 
     /// 指定値を内部状態へ反映し、依存する設定や派生値も更新する。
@@ -88,12 +110,12 @@ impl Scheduler {
             self.line_phase = 0;
             // 旧タイミングで予約済みの次走査線を破棄する。CRTC設定変更時点から
             // 新タイミングを適用し、1走査線分の古い周期を残さない。
-            self.events.clear();
             self.schedule_line_events(self.now);
         }
     }
 
     /// 現在走査線の表示開始・ラスタ・同期イベントをスケジューラへ登録する。
+    #[inline]
     fn schedule_line_events(&mut self, from: u64) {
         // 映像発振器はCPUクロックと独立している。10MHz機換算の1フレーム
         // 周期を機種別CPUクロックへ有理数で換算し、端数を累積する。
@@ -112,15 +134,9 @@ impl Scheduler {
         let line_cycles = base.saturating_add(carry);
         // 水平同期は走査線末尾の短いactive-low pulseとして扱う。正確な幅より、
         // GPIPをpollするソフトが両edgeを決定論的に観測できることを優先する。
-        let sync_at = from.saturating_add((line_cycles.saturating_mul(7) / 8).max(1));
-        self.events
-            .entry(sync_at)
-            .or_default()
-            .push(Event::HorizontalSync);
-        self.events
-            .entry(from.saturating_add(line_cycles))
-            .or_default()
-            .push(Event::Scanline);
+        self.next_hsync = from.saturating_add((line_cycles.saturating_mul(7) / 8).max(1));
+        self.next_scanline = from.saturating_add(line_cycles);
+        self.hsync_pending = true;
     }
 }
 

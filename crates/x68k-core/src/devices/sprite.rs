@@ -86,47 +86,65 @@ impl SpriteBg {
         frame
     }
 
+    /// スプライト/BG制御レジスタが表示許可になっているかを返す。
+    #[inline]
+    pub(crate) fn display_enabled(&self) -> bool {
+        self.bytes[0x808] & 2 != 0
+    }
+
     /// 現在のsprite RAMを用いて1走査線だけを合成する。XSP等がraster IRQで
     /// sprite番号を再利用するため、実フレームの最終状態から全行を描いてはならない。
     pub(crate) fn render_scanline(&self, video: &Video, width: u32, y: u32, line: &mut [u32]) {
         line.fill(0);
-        if self.bytes[0x808] & 2 == 0 {
+        if self.bytes.len() < 0x1_0000 || !self.display_enabled() {
             return;
         }
-        let (selected, selected_count) = self.selected_sprites(y);
-        self.draw_sprites_scanline(video, width, y, 1, &selected[..selected_count], line);
-        if self.bytes[0x809] & 8 != 0 {
+        let (selected, selected_count, pri_mask) = self.selected_sprites(y);
+        let selected = &selected[..selected_count];
+        let bg_ctrl = self.bytes[0x809];
+        if pri_mask & (1 << 1) != 0 {
+            self.draw_sprites_scanline(video, width, y, 1, selected, line);
+        }
+        if bg_ctrl & 8 != 0 {
             self.draw_bg_scanline(video, width, y, 1, line);
         }
-        self.draw_sprites_scanline(video, width, y, 2, &selected[..selected_count], line);
-        if self.bytes[0x809] & 1 != 0 {
+        if pri_mask & (1 << 2) != 0 {
+            self.draw_sprites_scanline(video, width, y, 2, selected, line);
+        }
+        if bg_ctrl & 1 != 0 {
             self.draw_bg_scanline(video, width, y, 0, line);
         }
-        self.draw_sprites_scanline(video, width, y, 3, &selected[..selected_count], line);
+        if pri_mask & (1 << 3) != 0 {
+            self.draw_sprites_scanline(video, width, y, 3, selected, line);
+        }
     }
 
     /// Cynthiaが1走査線で選択できるのはsprite番号の小さい方から32枚。
     /// priorityはBGとの前後関係であり、この選択順やsprite間の前後関係を変えない。
-    fn selected_sprites(&self, y: u32) -> ([u8; 32], usize) {
-        let mut selected = [0; 32];
+    fn selected_sprites(&self, y: u32) -> ([u8; 32], usize, u8) {
+        let mut selected = [0u8; 32];
         let mut count = 0;
+        let mut pri_mask = 0u8;
+        let yi = y as i32;
         for number in 0..128 {
             let base = number * 8;
-            if self.bytes[base + 7] & 3 == 0 {
+            let pri = self.bytes[base + 7] & 3;
+            if pri == 0 {
                 continue;
             }
             let py = (u16::from_be_bytes([self.bytes[base + 2], self.bytes[base + 3]]) & 0x03ff)
                 as i32
                 - 16;
-            if (py..py + 16).contains(&(y as i32)) {
+            if yi >= py && yi < py + 16 {
                 selected[count] = number as u8;
+                pri_mask |= 1 << pri;
                 count += 1;
                 if count == selected.len() {
                     break;
                 }
             }
         }
-        (selected, count)
+        (selected, count, pri_mask)
     }
 
     /// 現在の映像状態を出力先へ描画し、表示に必要な変換を適用する。
@@ -139,57 +157,124 @@ impl SpriteBg {
         selected: &[u8],
         line: &mut [u32],
     ) {
+        let width_i32 = width as i32;
         // 大きいsprite番号から描き、同一priorityでは小さい番号を前面にする。
         for &number in selected.iter().rev() {
-            let number = usize::from(number);
-            let base = number * 8;
+            let base = usize::from(number) * 8;
             if self.bytes[base + 7] & 3 != priority {
                 continue;
             }
             let px =
                 (u16::from_be_bytes([self.bytes[base], self.bytes[base + 1]]) & 0x03ff) as i32 - 16;
+            if px >= width_i32 || px + 16 <= 0 {
+                continue;
+            }
             let py = (u16::from_be_bytes([self.bytes[base + 2], self.bytes[base + 3]]) & 0x03ff)
                 as i32
                 - 16;
             let control = u16::from_be_bytes([self.bytes[base + 4], self.bytes[base + 5]]);
             let pattern = usize::from(control & 0x00ff);
+            let palette_high = ((control >> 4) as u8) & 0xf0;
+            let flip_x = control & 0x4000 != 0;
             let local_y = y as i32 - py;
             let sy = if control & 0x8000 != 0 {
                 15 - local_y
             } else {
                 local_y
             } as usize;
-            for local_x in 0..16 {
-                let screen_x = px + local_x;
-                if !(0..width as i32).contains(&screen_x) {
-                    continue;
-                }
-                let sx = if control & 0x4000 != 0 {
-                    15 - local_x
-                } else {
-                    local_x
-                } as usize;
-                let address = 0x8000 + pattern_address(pattern, 16, sx, sy);
-                let packed = self.bytes.get(address).copied().unwrap_or(0);
+            let row_base = 0x8000 + pattern * 128 + sy * 4;
+            let start_x = (-px).max(0);
+            let end_x = (width_i32 - px).min(16);
+            for local_x in start_x..end_x {
+                let screen_x = (px + local_x) as usize;
+                let sx = if flip_x { 15 - local_x } else { local_x } as usize;
+                let address = row_base + ((sx >> 1) & 3) + usize::from(sx >= 8) * 0x40;
+                let packed = self.bytes[address];
                 let nibble = if sx & 1 == 0 {
                     packed >> 4
                 } else {
                     packed & 0x0f
                 };
                 if nibble != 0 {
-                    let palette = ((control >> 4) as u8 & 0xf0) | nibble;
-                    line[screen_x as usize] = 0x1_0000 | u32::from(video.text_colour(palette));
+                    line[screen_x] = 0x1_0000 | u32::from(video.text_colour(palette_high | nibble));
                 }
             }
         }
     }
 
-    /// 現在の映像状態を出力先へ描画し、表示に必要な変換を適用する。
+    /// タイル単位でBG1走査線を高速描画する。
     fn draw_bg_scanline(&self, video: &Video, width: u32, y: u32, plane: usize, line: &mut [u32]) {
-        for x in 0..width {
-            if let Some(colour) = self.bg_pixel(video, x, y, plane) {
-                line[x as usize] = 0x1_0000 | u32::from(colour);
+        let control = self.bytes[0x811];
+        let tile_size = if control & 3 == 0 { 8usize } else { 16 };
+        let tile_shift = if tile_size == 8 { 3usize } else { 4 };
+        let tile_mask = tile_size - 1;
+        let coord_mask = if tile_size == 8 { 511usize } else { 1023 };
+        let scroll_base = plane * 4;
+        let scroll_x = u16::from_be_bytes([
+            self.bytes[0x800 + scroll_base],
+            self.bytes[0x801 + scroll_base],
+        ]) as usize;
+        let scroll_y = u16::from_be_bytes([
+            self.bytes[0x802 + scroll_base],
+            self.bytes[0x803 + scroll_base],
+        ]) as usize;
+        let sy = (y as usize + scroll_y) & coord_mask;
+        let plane_config = self.bytes[0x809];
+        let bg0_map_selected = if plane == 0 {
+            plane_config & 0x06 == 0x02
+        } else {
+            plane_config & 0x30 == 0x10
+        };
+        let map_row_base =
+            (if bg0_map_selected { 0xe000 } else { 0xc000 }) + ((sy >> tile_shift) * 64) * 2;
+        let tile_y = sy & tile_mask;
+
+        let width = width as usize;
+        let mut x = 0usize;
+        while x < width {
+            let sx = (x + scroll_x) & coord_mask;
+            let tile_x = sx >> tile_shift;
+            let start_local_x = sx & tile_mask;
+            let span = (tile_size - start_local_x).min(width - x);
+            let entry = map_row_base + tile_x * 2;
+            let descriptor = u16::from_be_bytes([self.bytes[entry], self.bytes[entry + 1]]);
+            let pattern = usize::from(descriptor & 0x00ff);
+            let palette_high = ((descriptor >> 4) as u8) & 0xf0;
+            let flip_x = descriptor & 0x4000 != 0;
+            let local_y = if descriptor & 0x8000 != 0 {
+                tile_size - 1 - tile_y
+            } else {
+                tile_y
+            };
+            let row_base = if tile_size == 8 {
+                0x8000 + pattern * 32 + local_y * 4
+            } else {
+                0x8000 + pattern * 128 + local_y * 4
+            };
+            for offset in 0..span {
+                let raw_lx = start_local_x + offset;
+                let lx = if flip_x {
+                    tile_size - 1 - raw_lx
+                } else {
+                    raw_lx
+                };
+                let address = if tile_size == 8 {
+                    row_base + (lx >> 1)
+                } else {
+                    row_base + ((lx >> 1) & 3) + usize::from(lx >= 8) * 0x40
+                };
+                let packed = self.bytes[address];
+                let nibble = if lx & 1 == 0 {
+                    packed >> 4
+                } else {
+                    packed & 0x0f
+                };
+                if nibble != 0 {
+                    line[x + offset] =
+                        0x1_0000 | u32::from(video.text_colour(palette_high | nibble));
+                }
             }
+            x += span;
         }
     }
 
@@ -243,6 +328,7 @@ impl SpriteBg {
         result
     }
 
+    #[cfg(test)]
     /// 現在のレジスタ値または入力から `bg_pixel` に対応する描画・転送情報を算出して返す。
     fn bg_pixel(&self, video: &Video, x: u32, y: u32, plane: usize) -> Option<u16> {
         let control = self.bytes[0x811];
@@ -296,6 +382,7 @@ impl SpriteBg {
     }
 }
 
+#[cfg(test)]
 /// 現在のレジスタ値または入力から `pattern_address` に対応する描画・転送情報を算出して返す。
 fn pattern_address(pattern: usize, tile_size: usize, x: usize, y: usize) -> usize {
     if tile_size == 8 {
@@ -473,5 +560,46 @@ mod tests {
 
         sprites.write(0x809, 0x28); // TXSEL=10 is not the BG0 map
         assert_eq!(sprites.render(&video, 1, 1)[0], 0x1_1111);
+    }
+
+    #[test]
+    /// タイル単位BG描画がピクセル単位参照実装と8x8/16x16・スクロール・反転で一致することを検証する。
+    fn tile_bg_scanline_matches_pixel_renderer_for_all_modes() {
+        let mut video = Video::default();
+        for idx in 1..16usize {
+            let colour = (idx as u16) * 0x0842;
+            let [hi, lo] = colour.to_be_bytes();
+            video.write((0x200 + idx * 2) as u32, hi);
+            video.write((0x200 + idx * 2 + 1) as u32, lo);
+        }
+        let mut sprites = SpriteBg::default();
+        sprites.write(0x808, 2);
+        sprites.write(0x809, 0x19); // BG0 + BG1
+        for i in 0..512u32 {
+            sprites.write(0x8000 + i, ((i * 37 + 13) & 0xff) as u8);
+        }
+        for tile in 0..64u32 {
+            let desc = ((tile & 3) << 14) | ((tile & 3) as u32);
+            sprites.write(0xc000 + tile * 2, (desc >> 8) as u8);
+            sprites.write(0xc000 + tile * 2 + 1, (desc & 0xff) as u8);
+            sprites.write(0xe000 + tile * 2, ((desc ^ 0xc000) >> 8) as u8);
+            sprites.write(0xe000 + tile * 2 + 1, ((desc + 1) & 0xff) as u8);
+        }
+        for mode in [0u8, 1u8] {
+            sprites.write(0x811, mode);
+            for (sx, sy) in [(0u16, 0u16), (3, 5), (13, 19), (509, 507)] {
+                sprites.write(0x800, (sx >> 8) as u8);
+                sprites.write(0x801, sx as u8);
+                sprites.write(0x802, (sy >> 8) as u8);
+                sprites.write(0x803, sy as u8);
+                let mut line = [0u32; 64];
+                sprites.render_scanline(&video, 64, 7, &mut line);
+                for x in 0..64u32 {
+                    let expected = sprites.pixel(&video, x, 7);
+                    let actual = (line[x as usize] & 0x1_0000 != 0).then_some(line[x as usize] as u16);
+                    assert_eq!(actual, expected, "mode={mode} sx={sx} sy={sy} x={x}");
+                }
+            }
+        }
     }
 }

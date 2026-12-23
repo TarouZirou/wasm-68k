@@ -88,6 +88,11 @@ impl MidiBoard {
         while self.transmit_cycles >= byte_cycles {
             self.transmit_cycles -= byte_cycles;
             if let Some(byte) = self.transmit.pop_front() {
+                // ホスト側がMIDI出力を消費しない間も無制限にメモリを増やさない。
+                const MAX_OUTPUT_QUEUE: usize = 4096;
+                if self.output.len() == MAX_OUTPUT_QUEUE {
+                    self.output.pop_front();
+                }
                 self.output.push_back(byte);
                 if self.transmit.len() < 256 && self.interrupt_enable & 0x40 != 0 {
                     self.raise(0x0c);
@@ -128,6 +133,9 @@ impl MidiBoard {
 
     /// 蓄積済みの状態またはデータを取り出し、処理済みとして整理する。
     pub(crate) fn drain(&mut self) -> Vec<u8> {
+        if self.output.is_empty() {
+            return Vec::new();
+        }
         self.output.drain(..).collect()
     }
 
@@ -161,5 +169,20 @@ mod tests {
         assert_eq!(midi.drain(), vec![0x90, 60]);
         midi.tick(1, 10_000_000);
         assert_eq!(midi.drain(), vec![100]);
+    }
+
+    #[test]
+    /// `output_queue_is_bounded_when_host_does_not_drain` が想定する振る舞いを検証する。
+    fn output_queue_is_bounded_when_host_does_not_drain() {
+        let mut midi = MidiBoard::default();
+        midi.write(3, 5);
+        for round in 0..10 {
+            for i in 0..512u16 {
+                midi.write(0x0d, ((round * 512 + i) & 0xff) as u8);
+            }
+            midi.tick(512 * 3_200, 10_000_000);
+        }
+        let drained = midi.drain();
+        assert_eq!(drained.len(), 4096);
     }
 }

@@ -340,7 +340,12 @@ impl Hdc {
             }
             Phase::DataOut => {
                 self.write_data.push(value);
-                let expected = self.write_blocks as usize * self.block_size();
+                let Some(expected) = (self.write_blocks as usize).checked_mul(self.block_size())
+                else {
+                    self.write_data.clear();
+                    self.fail(0x05, 0x21);
+                    return;
+                };
                 if self.write_data.len() >= expected {
                     self.commit_write(media);
                 }
@@ -385,22 +390,32 @@ impl Hdc {
             }
             0x0a | 0x2a => {
                 let (lba, blocks) = command_range(&self.command);
-                if !self.has_media(media) {
+                let Some(image) = self.selected_media(media) else {
                     self.fail(0x02, 0x3a);
-                } else if self
-                    .selected_media(media)
-                    .is_some_and(|image| image.write_protected)
-                {
+                    return;
+                };
+                if image.write_protected {
                     self.fail(0x07, 0x27);
+                    return;
+                }
+                let block_size = self.block_size();
+                let image_len = image.len();
+                let range_valid = (lba as usize)
+                    .checked_mul(block_size)
+                    .zip((blocks as usize).checked_mul(block_size))
+                    .and_then(|(start, len)| start.checked_add(len))
+                    .is_some_and(|end| end <= image_len);
+                if !range_valid {
+                    self.fail(0x05, 0x21);
+                    return;
+                }
+                self.write_lba = lba;
+                self.write_blocks = blocks;
+                self.write_data.clear();
+                if blocks == 0 {
+                    self.finish_ok();
                 } else {
-                    self.write_lba = lba;
-                    self.write_blocks = blocks;
-                    self.write_data.clear();
-                    if blocks == 0 {
-                        self.finish_ok();
-                    } else {
-                        self.phase = Phase::DataOut;
-                    }
+                    self.phase = Phase::DataOut;
                 }
             }
             0x12 => {
@@ -767,6 +782,25 @@ mod tests {
             hdc.write(1, byte, &mut media);
         }
         assert_eq!(hdc.read(1, &media), 0x02); // CHECK CONDITION status
+        assert_eq!(hdc.read(1, &media), 0); // MESSAGE IN
+    }
+
+    #[test]
+    /// `malformed_large_write_cdb_fails_immediately_without_buffering` が想定する振る舞いを検証する。
+    fn malformed_large_write_cdb_fails_immediately_without_buffering() {
+        let mut media = BTreeMap::from([(
+            DriveId::HardDisk(0),
+            MediaImage::parse(MediaFormat::Hdf, &vec![0; SASI_BLOCK_SIZE * 2], false).unwrap(),
+        )]);
+        let mut hdc = Hdc::default();
+        select(&mut hdc, &mut media);
+
+        // WRITE(10) with out-of-range block count must fail before entering DataOut.
+        for byte in [0x2a, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0] {
+            hdc.write(1, byte, &mut media);
+        }
+        assert_eq!(hdc.phase, Phase::Status);
+        assert_eq!(hdc.read(1, &media), 0x02); // CHECK CONDITION
         assert_eq!(hdc.read(1, &media), 0); // MESSAGE IN
     }
 

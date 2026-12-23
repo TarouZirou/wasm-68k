@@ -110,6 +110,10 @@ impl Mfp {
 
     /// MFP USARTの受信FIFOへキーボードスキャンコードを追加してIRQを立てる。
     pub(crate) fn receive_keyboard(&mut self, value: u8) {
+        const MAX_SERIAL_QUEUE: usize = 256;
+        if self.serial.len() == MAX_SERIAL_QUEUE {
+            self.serial.pop_front();
+        }
         self.serial.push_back(value);
         self.raise(3);
     }
@@ -334,5 +338,15 @@ mod tests {
         assert!(!mfp.gpip_rising_edge(0x10));
         mfp.write(0x03, 0x16);
         assert!(mfp.gpip_rising_edge(0x10));
+    }
+
+    #[test]
+    /// `keyboard_serial_queue_is_bounded` が想定する振る舞いを検証する。
+    fn keyboard_serial_queue_is_bounded() {
+        let mut mfp = Mfp::default();
+        for i in 0..512u16 {
+            mfp.receive_keyboard((i & 0x7f) as u8);
+        }
+        assert_eq!(mfp.serial.len(), 256);
     }
 }
