@@ -242,15 +242,18 @@
 						><button data-load="cgrom">読込</button>
 					</div>
 					<p class="cgrom-hint" id="cgrom-hint">
-						未読込時はCGROM由来の文字が空フォントになります（画面の一線や点滅は起動途中のTVRAM表示です）。
+						未読込でも内蔵のパブリックドメイン互換CGROM（東雲フォント・JIS第1/第2水準対応）を自動適用します。実機CGROM.DATを読み込むと上書きされます。
 					</p>
 					<div class="media-row">
 						<span>SCSI ROM</span
 						><span class="media-name" id="scsi-name">未読込</span
-						><button data-load="scsi">読込</button>
+						><span class="toolbar"
+							><button data-load="scsi">読込</button
+							><button id="builtin-scsi">内蔵互換</button></span
+						>
 					</div>
 					<p class="cgrom-hint" id="scsi-hint">
-						SCSIINROM.DATはX68030内蔵用です。X68000/XVIの拡張用はSCSIEXROM.DATを使用してください。
+						HDD接続時は内蔵のクリーンルーム互換SCSI ROMを自動適用します。実機ROMはX68000/XVIにSCSIEXROM.DAT、X68030にSCSIINROM.DATを使用してください。
 					</p>
 					<div class="toolbar">
 						<button id="clear-roms">保存ROMを消去</button>
@@ -268,6 +271,10 @@
 						<button id="official-software">
 							公式Human68kを起動
 						</button>
+						<label class="row"
+							><span>次回から自動起動</span
+							><input id="auto-boot-official" type="checkbox"
+						/></label>
 						<p class="danger">
 							Xシリーズ／エミュレータ専用・非商用のみ。
 							<a
@@ -537,7 +544,7 @@
 				rel="license"
 				>別許諾・非商用</a
 			>
-			· CGROM・ゲームは同梱していません
+			· 東雲互換CGROM内蔵・ゲームは同梱していません
 		</footer>
 		<input id="file-picker" type="file" hidden />
 		<!-- 相対URLにして、Pagesの /wasm-68k/ サブパスでも開発サーバーでも同じ入口にする。 -->

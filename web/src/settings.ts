@@ -19,6 +19,7 @@ export interface SettingsElements {
   modemEnabled: HTMLInputElement;
   modemRelay: HTMLInputElement;
   joystickKind: HTMLSelectElement;
+  autoBootOfficial: HTMLInputElement;
   keymap: HTMLTextAreaElement;
 }
 
@@ -42,6 +43,7 @@ export function saveUiSettings(store: BrowserBinaryStore, els: SettingsElements)
     modemEnabled: els.modemEnabled.checked,
     modemRelay: els.modemRelay.value,
     joystickKind: els.joystickKind.value,
+    autoBootOfficial: els.autoBootOfficial.checked,
   }));
   return store.putSerialized("settings", bytes);
 }
@@ -73,6 +75,9 @@ export async function restoreUiSettings(
       if (typeof s.modemRelay === "string") els.modemRelay.value = s.modemRelay;
       if (["standard", "6button", "cyberstick"].includes(String(s.joystickKind))) {
         els.joystickKind.value = String(s.joystickKind);
+      }
+      if (typeof s.autoBootOfficial === "boolean") {
+        els.autoBootOfficial.checked = s.autoBootOfficial;
       }
     } catch (error) {
       console.warn("破損した保存設定を無視しました", error);

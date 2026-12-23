@@ -52,12 +52,14 @@ fn sram_ram_size_word_reports_installed_memory() {
 }
 
 #[test]
-fn missing_cgrom_is_mapped_as_blank_font_instead_of_bus_error() {
+fn missing_cgrom_uses_builtin_shinonome_and_allows_user_override() {
     let mut bus = Bus::new(&MachineConfig::default(), 1024 * 1024);
-    assert_eq!(bus.try_read_byte(CGROM_BASE).unwrap(), 0);
-    assert_eq!(bus.try_read_byte(CGROM_BASE + CGROM_SIZE - 1).unwrap(), 0);
+    // 未読込時は内蔵のパブリックドメイン東雲CGROMが読め、'A' (0x41) が非ゼロになる。
+    let a_offset = CGROM_BASE + 0x3a800 + 0x41 * 16;
+    assert!((0..16).any(|row| bus.try_read_byte(a_offset + row).unwrap() != 0));
     // 直後の$FC0000は未装着内蔵SCSI ROMのopen-bus窓。
     assert_eq!(bus.try_read_byte(CGROM_BASE + CGROM_SIZE).unwrap(), 0xff);
+    // ユーザー指定CGROMを読み込むとそちらが優先される。
     bus.cgrom = vec![0xa5; CGROM_SIZE as usize];
     assert_eq!(bus.try_read_byte(CGROM_BASE + 123).unwrap(), 0xa5);
 }

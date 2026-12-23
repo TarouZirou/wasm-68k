@@ -56,6 +56,11 @@ fn official_ipl_boots_human68k_to_the_command_prompt_workload() {
         0,
         "IOC acknowledge must not be spurious"
     );
+    let non_black_pixels = machine.framebuffer().iter().filter(|&&px| px != 0).count();
+    assert!(
+        non_black_pixels > 500,
+        "built-in Shinonome CGROM must render visible Human68k startup text (got {non_black_pixels} non-black pixels)"
+    );
     let hashes = machine.content_hashes();
     assert_eq!(
         hex(&hashes.iter().find(|(slot, _)| slot == "rom:ipl").unwrap().1),

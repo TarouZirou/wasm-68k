@@ -175,6 +175,11 @@ impl WebX68k {
         self.machine.load_rom(kind, bytes).map_err(js_error)
     }
 
+    /// 現在機種に適合するクリーンルーム互換8KiB SCSI ROMを読み込む。
+    pub fn load_builtin_scsi_rom(&mut self) -> Result<(), JsValue> {
+        self.machine.load_builtin_scsi_rom().map_err(js_error)
+    }
+
     /// 媒体を検証して対象ドライブへ装着し、アクセス可能な状態にする。
     pub fn mount_media(
         &mut self,

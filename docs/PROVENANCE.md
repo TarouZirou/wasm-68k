@@ -100,6 +100,17 @@ The original PX68k file headers do not name an individual copyright holder;
 copyright remains with the PX68k contributors. No CPU core or copyrighted ROM
 data was imported.
 
+- `Shinonome Font` (東雲フォント, Public Domain, Yasuyuki Furukawa / The
+  Electronic Font Open Laboratory, sourced from `code4fukui/shinonome-font`,
+  license preserved at `licenses/shinonome-PUBLIC-DOMAIN.txt`): 16x16 JIS X 0208
+  (Non-Kanji, JIS Level 1, JIS Level 2) and 8x16 JIS X 0201 / ISO 8859-1 bitmaps
+  packed into `crates/x68k-core/assets/cgrom_shinonome_16.lz4` and expanded at
+  runtime into a full 768 KiB X68000-compatible fallback CGROM (8x8, 8x16, 12x12,
+  12x24, 16x16, 24x24). No bytes from Sharp's proprietary `CGROM.DAT` are used.
+- `crates/x68k-core/src/scsi_rom.rs`: clean-room GPL-2.0-only 8 KiB X68000 SCSI
+  compatibility ROM generator (`SCSIEX` / `SCSIIN` header + minimal 68000 init
+  and `_SCSIDRV` IOCS stub). No bytes from Sharp's proprietary SCSI ROMs are used.
+
 ## Original code
 
 All Rust, TypeScript, JavaScript, WGSL and workflow code currently present in

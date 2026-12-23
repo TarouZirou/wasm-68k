@@ -30,6 +30,7 @@ type Emulator = Omit<WebX68k, "frame"> & {
   screen_height(): number;
   sram_revision(): bigint;
   set_volume(volume: number): void;
+  load_builtin_scsi_rom(): void;
   set_joystick_kind(port: number, kind: string): void;
   set_neptune_enabled(enabled: boolean): void;
   set_virtual_gateway_enabled(enabled: boolean): void;
@@ -95,6 +96,7 @@ const modemEnabledInput = $<HTMLInputElement>("modem-enabled");
 const modemRelayInput = $<HTMLInputElement>("modem-relay");
 const modemStatusSpan = $<HTMLSpanElement>("modem-status");
 const joystickKindSelect = $<HTMLSelectElement>("joystick-kind");
+const autoBootOfficialInput = $<HTMLInputElement>("auto-boot-official");
 const printerBytesSpan = $<HTMLSpanElement>("printer-bytes");
 const settingsElements: SettingsElements = {
   model,
@@ -114,6 +116,7 @@ const settingsElements: SettingsElements = {
   modemEnabled: modemEnabledInput,
   modemRelay: modemRelayInput,
   joystickKind: joystickKindSelect,
+  autoBootOfficial: autoBootOfficialInput,
   keymap: $<HTMLTextAreaElement>("keymap"),
 };
 
@@ -203,9 +206,9 @@ async function bootOfficialHuman68k(): Promise<void> {
     const cgromLoaded = $<HTMLSpanElement>("cgrom-name").textContent !== "未読込";
     $<HTMLParagraphElement>("cgrom-hint").hidden = cgromLoaded;
     message(
-      `Sharp公式IPLとHuman68k 3.02を起動しました（書込保護・非商用許諾）${
-        cgromLoaded ? "" : "。文字表示にはユーザー所有のCGROMを読み込んでください"
-      }`,
+      `Sharp公式IPLとHuman68k 3.02を起動しました（書込保護・非商用許諾${
+        cgromLoaded ? "" : "・内蔵東雲CGROM適用"
+      }）`,
     );
   } finally {
     if (!started) emulator.set_paused(wasPaused);
@@ -363,6 +366,10 @@ async function loadFile(file: File, target: LoadTarget): Promise<void> {
   const drive = isHdd ? 0 : Number(target.at(-1));
   const suffix = extension(file.name);
   const format = isHdd ? "hdf" : suffix === "2hd" ? "xdf" : suffix;
+  if (isHdd && $<HTMLSpanElement>("scsi-name").textContent === "未読込") {
+    emulator.load_builtin_scsi_rom();
+    $<HTMLSpanElement>("scsi-name").textContent = "内蔵互換SCSI ROM";
+  }
   emulator.mount_media(
     isHdd ? "hard-disk" : "floppy",
     drive,
@@ -621,6 +628,15 @@ function wireUi(): void {
     message("再配布可能な合成診断IPL・XDFを起動しました");
   };
   $<HTMLButtonElement>("official-software").onclick = () => void bootOfficialHuman68k().catch(showError);
+  autoBootOfficialInput.onchange = () => void saveSettings().catch(console.warn);
+  $<HTMLButtonElement>("builtin-scsi").onclick = () => {
+    if (!emulatorReady) return;
+    try {
+      emulator.load_builtin_scsi_rom();
+      $<HTMLSpanElement>("scsi-name").textContent = "内蔵互換SCSI ROM";
+      message("内蔵のクリーンルーム互換SCSI ROMを読み込みました");
+    } catch (error) { showError(error); }
+  };
   pauseButton.onclick = () => {
     if (!emulatorReady) return;
     emulator.set_paused(!emulator.is_paused());
@@ -890,6 +906,9 @@ async function main(): Promise<void> {
   }
   wireUi();
   await scheduleCreateEmulator();
+  if (autoBootOfficialInput.checked && !autoPauseAfterFirstFrame && $<HTMLSpanElement>("ipl-name").textContent === "未読込") {
+    void bootOfficialHuman68k().catch(showError);
+  }
   requestAnimationFrame(animate);
 }
 

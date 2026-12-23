@@ -52,14 +52,14 @@ impl Bus {
             return Some(value);
         }
         if (CGROM_BASE..CGROM_BASE + CGROM_SIZE).contains(&address) {
-            // 実機ではCGROMソケットのアドレス領域が常に存在する。合法なdumpが
-            // 未読込でもbus errorにはせず、空フォントとして0を返す。
-            return Some(
-                self.cgrom
-                    .get((address - CGROM_BASE) as usize)
-                    .copied()
-                    .unwrap_or(0),
-            );
+            // ユーザー所有のCGROM.DATが未読込の間は、内蔵のパブリックドメイン
+            // 互換CGROM（東雲フォント768KiB）をフォールバックとして公開する。
+            let cgrom = if self.cgrom.is_empty() {
+                crate::cgrom::builtin_cgrom()
+            } else {
+                self.cgrom.as_slice()
+            };
+            return Some(cgrom.get((address - CGROM_BASE) as usize).copied().unwrap_or(0));
         }
         let scsi_base = self.scsi_rom_base();
         if (self.scsi_rom.is_empty() || scsi_base != 0x00fc_0000)

@@ -305,6 +305,12 @@ impl Machine {
         Ok(())
     }
 
+    /// 現在機種に適合するクリーンルーム互換8KiB SCSI ROMを読み込む。
+    pub fn load_builtin_scsi_rom(&mut self) -> Result<(), MachineError> {
+        let rom = crate::scsi_rom::builtin_scsi_rom(self.config.model);
+        self.load_rom(RomKind::Scsi, &rom)
+    }
+
     /// 媒体を検証して対象ドライブへ装着し、アクセス可能な状態にする。
     pub fn mount_media(
         &mut self,

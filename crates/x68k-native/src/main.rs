@@ -15,7 +15,9 @@ use winit::event::{DeviceEvent, ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::PhysicalKey;
 use winit::window::{Window, WindowId};
-use x68k_core::{InputEvent, JoystickKind, Machine, MachineConfig, MachineModel};
+use x68k_core::{
+    DriveId, InputEvent, JoystickKind, Machine, MachineConfig, MachineModel, MediaFormat, RomKind,
+};
 use x68k_render::Renderer;
 
 use crate::io::{AudioOutput, MidiOutput};
@@ -23,6 +25,13 @@ use crate::keyboard::KeyboardState;
 
 struct CliOptions {
     model: MachineModel,
+    official: bool,
+    ipl: Option<String>,
+    cgrom: Option<String>,
+    scsi: Option<String>,
+    builtin_scsi: bool,
+    fdd0: Option<String>,
+    hdd0: Option<String>,
     neptune: bool,
     virtual_gateway: bool,
     modem: bool,
@@ -33,6 +42,13 @@ impl Default for CliOptions {
     fn default() -> Self {
         Self {
             model: MachineModel::X68000,
+            official: false,
+            ipl: None,
+            cgrom: None,
+            scsi: None,
+            builtin_scsi: false,
+            fdd0: None,
+            hdd0: None,
             neptune: false,
             virtual_gateway: true,
             modem: false,
@@ -41,12 +57,19 @@ impl Default for CliOptions {
     }
 }
 
-/// コマンドライン引数から機種および拡張ボード設定を読み取る。
+/// コマンドライン引数から機種および拡張ボード・アセット設定を読み取る。
 fn parse_cli_options() -> CliOptions {
     let mut opts = CliOptions::default();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--official" => opts.official = true,
+            "--ipl" => opts.ipl = args.next(),
+            "--cgrom" => opts.cgrom = args.next(),
+            "--scsi" => opts.scsi = args.next(),
+            "--builtin-scsi" => opts.builtin_scsi = true,
+            "--fdd0" => opts.fdd0 = args.next(),
+            "--hdd0" => opts.hdd0 = args.next(),
             "--neptune" => opts.neptune = true,
             "--no-gateway" => opts.virtual_gateway = false,
             "--modem" => opts.modem = true,
@@ -72,6 +95,52 @@ fn parse_cli_options() -> CliOptions {
         }
     }
     opts
+}
+
+/// CLIオプションで指定されたROMおよび媒体をマシンへ自動ロードする。
+fn load_cli_assets(machine: &mut Machine, opts: &CliOptions) -> anyhow::Result<()> {
+    if let Some(path) = &opts.cgrom {
+        machine.load_rom(RomKind::CharacterGenerator, &std::fs::read(path)?)?;
+    }
+    if let Some(path) = &opts.scsi {
+        machine.load_rom(RomKind::Scsi, &std::fs::read(path)?)?;
+    } else if opts.builtin_scsi || opts.hdd0.is_some() {
+        machine.load_builtin_scsi_rom()?;
+    }
+    if let Some(path) = &opts.hdd0 {
+        machine.mount_media(
+            DriveId::HardDisk(0),
+            MediaFormat::Hdf,
+            &std::fs::read(path)?,
+            false,
+        )?;
+    }
+    if let Some(path) = &opts.fdd0 {
+        let format = match path.rsplit('.').next().map(str::to_ascii_lowercase).as_deref() {
+            Some("dim") => MediaFormat::Dim,
+            Some("d88" | "88d") => MediaFormat::D88,
+            _ => MediaFormat::Xdf,
+        };
+        machine.mount_media(DriveId::Floppy(0), format, &std::fs::read(path)?, false)?;
+    }
+    if let Some(path) = &opts.ipl {
+        machine.load_rom(RomKind::Ipl, &std::fs::read(path)?)?;
+    } else if opts.official {
+        let ipl_file = match opts.model {
+            MachineModel::X68000 => "IPLROM.DAT",
+            MachineModel::X68000Xvi => "IPLROMXV.DAT",
+            MachineModel::X68030 => "IPLROM30.DAT",
+        };
+        let sharp_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../web/public/sharp");
+        if opts.fdd0.is_none() {
+            let disk = std::fs::read(sharp_dir.join("HUMAN302.XDF"))?;
+            machine.mount_media(DriveId::Floppy(0), MediaFormat::Xdf, &disk, true)?;
+        }
+        let ipl = std::fs::read(sharp_dir.join(ipl_file))?;
+        machine.load_rom(RomKind::Ipl, &ipl)?;
+    }
+    Ok(())
 }
 
 struct App {
@@ -282,6 +351,11 @@ fn main() -> anyhow::Result<()> {
     };
     let mut config = MachineConfig {
         model: opts.model,
+        ram_bytes: if opts.official {
+            9 * 1024 * 1024
+        } else {
+            MachineConfig::default().ram_bytes
+        },
         ..MachineConfig::default()
     };
     if let Some(audio) = &audio {
@@ -300,6 +374,7 @@ fn main() -> anyhow::Result<()> {
     machine.set_virtual_gateway_enabled(opts.virtual_gateway);
     machine.set_modem_enabled(opts.modem);
     machine.set_joystick_kind(0, opts.joystick);
+    load_cli_assets(&mut machine, &opts)?;
 
     let mut app = App {
         machine,
