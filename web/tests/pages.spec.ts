@@ -364,7 +364,7 @@ test("drag-and-drop mounts HDF and X68S state round-trips", async ({ page }) => 
   await expect(page.locator("#ipl-name")).toHaveText("合成診断IPL");
   const state = await readDownload(page, "#export-state");
   expect(state.subarray(0, 4).toString("ascii")).toBe("X68S");
-  expect(state.readUInt16LE(4)).toBe(10);
+  expect(state.readUInt16LE(4)).toBe(11);
 
   await page.locator("#import-state").click();
   await page.locator("#file-picker").setInputFiles({

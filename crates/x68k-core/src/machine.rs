@@ -4,11 +4,12 @@ use m68k::{AddressBus, CpuCore, CpuType, HleHandler, NoOpHleHandler, StepResult}
 use sha2::{Digest, Sha256};
 
 use crate::bus::Bus;
+use crate::devices::modem::ModemEvent;
 use crate::media::MediaImage;
 use crate::state::{self, CpuSnapshot, StatePayloadRef};
 use crate::{
-    DriveId, FrameResult, InputEvent, MAX_SCREEN_HEIGHT, MAX_SCREEN_WIDTH, MachineConfig,
-    MachineError, MachineModel, MediaFormat, RomKind, VideoOptions,
+    DriveId, FrameResult, InputEvent, JoystickKind, MAX_SCREEN_HEIGHT, MAX_SCREEN_WIDTH,
+    MachineConfig, MachineError, MachineModel, MediaFormat, RomKind, VideoOptions,
 };
 
 const DEFAULT_WIDTH: u32 = 768;
@@ -617,6 +618,88 @@ impl Machine {
     /// 蓄積済みの状態またはデータを取り出し、処理済みとして整理する。
     pub fn drain_midi(&mut self) -> Vec<u8> {
         self.bus.drain_midi()
+    }
+
+    // --- 拡張ボード・周辺機器API（Neptune-X / RS-232Cモデム / サイバースティック / プリンタ） ---
+
+    /// Neptune-X Ethernetボードの装着状態を切り替える。
+    pub fn set_neptune_enabled(&mut self, enabled: bool) {
+        self.bus.set_neptune_enabled(enabled);
+    }
+
+    /// Neptune-Xの組み込み仮想ゲートウェイ（ARP / ICMP Ping / DHCP）を切り替える。
+    pub fn set_virtual_gateway_enabled(&mut self, enabled: bool) {
+        self.bus.set_virtual_gateway_enabled(enabled);
+    }
+
+    /// Neptune-XのMACアドレスを設定する。
+    pub fn set_neptune_mac(&mut self, mac: [u8; 6]) {
+        self.bus.set_neptune_mac(mac);
+    }
+
+    /// Neptune-Xが送信した生Ethernetフレーム一覧を取り出す。
+    pub fn drain_ethernet_tx(&mut self) -> Vec<Vec<u8>> {
+        self.bus.drain_ethernet_tx()
+    }
+
+    /// 外部ブリッジから受信した生EthernetフレームをNeptune-Xへ投入する。
+    pub fn push_ethernet_rx(&mut self, frame: &[u8]) -> bool {
+        self.bus.push_ethernet_rx(frame)
+    }
+
+    /// Neptune-Xの装着状態・仮想GW・MAC・送受信パケット数を診断用に返す。
+    pub fn neptune_diagnostics(&self) -> (bool, bool, [u8; 6], u64, u64) {
+        self.bus.neptune_diagnostics()
+    }
+
+    /// RS-232C仮想Hayes ATモデムの有効・無効を切り替える。
+    pub fn set_modem_enabled(&mut self, enabled: bool) {
+        self.bus.set_modem_enabled(enabled);
+    }
+
+    /// RS-232C仮想モデムのキャリア状態（外部ブリッジ接続／切断）を反映する。
+    pub fn set_modem_carrier(&mut self, connected: bool) {
+        self.bus.set_modem_carrier(connected);
+    }
+
+    /// RS-232C仮想モデムの `(enabled, online)` 状態を返す。
+    pub fn modem_status(&self) -> (bool, bool) {
+        self.bus.modem_status()
+    }
+
+    /// RS-232C (Ch.A) 送信データを取り出す。
+    pub fn drain_serial_tx(&mut self) -> Vec<u8> {
+        self.bus.drain_serial_tx()
+    }
+
+    /// RS-232C (Ch.A) へ受信データを投入する。
+    pub fn push_serial_rx(&mut self, bytes: &[u8]) {
+        self.bus.push_serial_rx(bytes);
+    }
+
+    /// 仮想モデムが発生させたダイヤル・切断イベントを取り出す。
+    pub fn drain_modem_events(&mut self) -> Vec<ModemEvent> {
+        self.bus.drain_modem_events()
+    }
+
+    /// ジョイスティックポートのコントローラ種別を設定する。
+    pub fn set_joystick_kind(&mut self, port: u8, kind: JoystickKind) {
+        self.bus.set_joystick_kind(port, kind);
+    }
+
+    /// ジョイスティックポートのコントローラ種別を返す。
+    pub fn joystick_kind(&self, port: u8) -> JoystickKind {
+        self.bus.joystick_kind(port)
+    }
+
+    /// セントロニクス・プリンタポートへ蓄積された印字データを取り出す。
+    pub fn drain_printer(&mut self) -> Vec<u8> {
+        self.bus.drain_printer()
+    }
+
+    /// セントロニクス・プリンタポートに蓄積されている未回収バイト数を返す。
+    pub fn printer_buffered_len(&self) -> usize {
+        self.bus.printer_buffered_len()
     }
 
     /// バッテリバックアップSRAMの現在内容を参照として返す。

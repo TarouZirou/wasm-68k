@@ -1,216 +1,77 @@
 //! X68000 エミュレータのネイティブデバッグランナー。
 //!
-//! ブラウザを介さずにコアを高速に動かし、println デバッグやプロファイリングを
+//! ブラウザを介さずにコアを高速に動かし、デバッグやプロファイリングを
 //! 可能にする。描画は `x68k-render` (wgpu) を使用する。
 
+mod io;
 mod keyboard;
 
-use std::collections::{HashSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sdl2::audio::{AudioCallback, AudioDevice, AudioSpecDesired};
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, ElementState, MouseButton, WindowEvent};
-use winit::event_loop::ControlFlow;
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::PhysicalKey;
 use winit::window::{Window, WindowId};
-use x68k_core::{InputEvent, Machine, MachineConfig};
+use x68k_core::{InputEvent, JoystickKind, Machine, MachineConfig, MachineModel};
 use x68k_render::Renderer;
 
+use crate::io::{AudioOutput, MidiOutput};
 use crate::keyboard::KeyboardState;
 
-struct MidiOutput {
-    connection: midir::MidiOutputConnection,
-    parser: MidiParser,
+struct CliOptions {
+    model: MachineModel,
+    neptune: bool,
+    virtual_gateway: bool,
+    modem: bool,
+    joystick: JoystickKind,
 }
 
-impl MidiOutput {
-    /// 必要な初期値と依存オブジェクトを設定し、利用可能なインスタンスを構築する。
-    fn new() -> anyhow::Result<Self> {
-        let output = midir::MidiOutput::new("wasm-68k")?;
-        let port = output
-            .ports()
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("MIDI output port is not available"))?;
-        let name = output.port_name(&port)?;
-        let connection = output
-            .connect(&port, "wasm-68k output")
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        log::info!("MIDI output: {name}");
-        Ok(Self {
-            connection,
-            parser: MidiParser::default(),
-        })
-    }
-
-    /// MIDIメッセージを選択済みのネイティブ出力ポートへ送信する。
-    fn send(&mut self, bytes: Vec<u8>) {
-        for message in self.parser.push(&bytes) {
-            if let Err(error) = self.connection.send(&message) {
-                log::warn!("MIDI send failed: {error}");
-            }
+impl Default for CliOptions {
+    fn default() -> Self {
+        Self {
+            model: MachineModel::X68000,
+            neptune: false,
+            virtual_gateway: true,
+            modem: false,
+            joystick: JoystickKind::Standard2Button,
         }
     }
 }
 
-#[derive(Default)]
-struct MidiParser {
-    running_status: Option<u8>,
-    message: Vec<u8>,
-    expected: usize,
-    sysex: bool,
-}
-
-impl MidiParser {
-    /// 入力を処理待ちキューへ追加し、後続処理で利用できるようにする。
-    fn push(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
-        let mut complete = Vec::new();
-        for &byte in bytes {
-            if byte >= 0xf8 {
-                complete.push(vec![byte]);
-                continue;
-            }
-            if self.sysex {
-                self.message.push(byte);
-                if byte == 0xf7 {
-                    complete.push(std::mem::take(&mut self.message));
-                    self.sysex = false;
-                }
-                continue;
-            }
-            if byte & 0x80 != 0 {
-                self.message.clear();
-                self.message.push(byte);
-                self.expected = midi_message_length(byte);
-                self.sysex = byte == 0xf0;
-                self.running_status = (byte < 0xf0).then_some(byte);
-                if self.expected == 1 {
-                    complete.push(std::mem::take(&mut self.message));
-                }
-                continue;
-            }
-            if self.message.is_empty()
-                && let Some(status) = self.running_status
-            {
-                self.message.push(status);
-                self.expected = midi_message_length(status);
-            }
-            if !self.message.is_empty() {
-                self.message.push(byte);
-                if self.message.len() == self.expected {
-                    complete.push(std::mem::take(&mut self.message));
+/// コマンドライン引数から機種および拡張ボード設定を読み取る。
+fn parse_cli_options() -> CliOptions {
+    let mut opts = CliOptions::default();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--neptune" => opts.neptune = true,
+            "--no-gateway" => opts.virtual_gateway = false,
+            "--modem" => opts.modem = true,
+            "--model" => {
+                if let Some(val) = args.next() {
+                    opts.model = match val.to_ascii_lowercase().as_str() {
+                        "xvi" | "16mhz" => MachineModel::X68000Xvi,
+                        "x68030" | "25mhz" => MachineModel::X68030,
+                        _ => MachineModel::X68000,
+                    };
                 }
             }
-        }
-        complete
-    }
-}
-
-/// MIDIステータスバイトからメッセージ全体のバイト数を返す。
-fn midi_message_length(status: u8) -> usize {
-    match status {
-        0x80..=0xbf | 0xe0..=0xef | 0xf2 => 3,
-        0xc0..=0xdf | 0xf1 | 0xf3 => 2,
-        0xf0 => usize::MAX,
-        _ => 1,
-    }
-}
-
-/// コアが生成したインターリーブ stereo PCM をホストの出力形式へ橋渡しする。
-struct AudioOutput {
-    queue: Arc<Mutex<VecDeque<f32>>>,
-    _sdl: sdl2::Sdl,
-    _device: AudioDevice<QueueCallback>,
-    sample_rate: u32,
-}
-
-struct QueueCallback {
-    queue: Arc<Mutex<VecDeque<f32>>>,
-    channels: usize,
-}
-
-impl AudioCallback for QueueCallback {
-    type Channel = f32;
-
-    /// MIDI出力コールバックをコアへ登録し、生成メッセージを転送する。
-    fn callback(&mut self, output: &mut [f32]) {
-        write_audio(output, self.channels, &self.queue);
-    }
-}
-
-impl AudioOutput {
-    /// 必要な初期値と依存オブジェクトを設定し、利用可能なインスタンスを構築する。
-    fn new() -> anyhow::Result<Self> {
-        let sdl = sdl2::init().map_err(anyhow::Error::msg)?;
-        let audio = sdl.audio().map_err(anyhow::Error::msg)?;
-        let queue = Arc::new(Mutex::new(VecDeque::with_capacity(48_000)));
-        let callback_queue = Arc::clone(&queue);
-        let desired = AudioSpecDesired {
-            freq: Some(48_000),
-            channels: Some(2),
-            samples: Some(1024),
-        };
-        let device = audio
-            .open_playback(None, &desired, move |spec| QueueCallback {
-                queue: callback_queue,
-                channels: usize::from(spec.channels),
-            })
-            .map_err(anyhow::Error::msg)?;
-        let sample_rate = device.spec().freq.max(1) as u32;
-        log::info!(
-            "audio output: {} Hz, {} channels",
-            sample_rate,
-            device.spec().channels
-        );
-        device.resume();
-
-        Ok(Self {
-            queue,
-            _sdl: sdl,
-            _device: device,
-            sample_rate,
-        })
-    }
-
-    /// 入力を処理待ちキューへ追加し、後続処理で利用できるようにする。
-    fn enqueue(&self, samples: Vec<f32>) {
-        let Ok(mut queue) = self.queue.lock() else {
-            return;
-        };
-        // 描画停止後の復帰時などに古い音が長く残らないよう、最大1秒に制限する。
-        let capacity = self.sample_rate as usize * 2;
-        let overflow = queue
-            .len()
-            .saturating_add(samples.len())
-            .saturating_sub(capacity);
-        let discard = overflow.min(queue.len());
-        queue.drain(..discard);
-        queue.extend(samples);
-    }
-}
-
-/// 対象のメモリまたはレジスタへ値を書き込み、必要な副作用を反映する。
-fn write_audio(output: &mut [f32], channels: usize, queue: &Mutex<VecDeque<f32>>) {
-    let Ok(mut queue) = queue.lock() else {
-        output.fill(0.0);
-        return;
-    };
-    for frame in output.chunks_mut(channels) {
-        let left = queue.pop_front().unwrap_or(0.0);
-        let right = queue.pop_front().unwrap_or(0.0);
-        if channels == 1 {
-            frame[0] = (left + right) * 0.5;
-        } else {
-            frame[0] = left;
-            frame[1] = right;
-            for sample in &mut frame[2..] {
-                *sample = (left + right) * 0.5;
+            "--joystick" => {
+                if let Some(val) = args.next() {
+                    opts.joystick = match val.to_ascii_lowercase().as_str() {
+                        "6button" | "md6b" => JoystickKind::MegaDrive6Button,
+                        "cyberstick" | "cz-8nj2" => JoystickKind::CyberStickAnalog,
+                        _ => JoystickKind::Standard2Button,
+                    };
+                }
             }
+            _ => {}
         }
     }
+    opts
 }
 
 struct App {
@@ -228,7 +89,7 @@ struct App {
 }
 
 impl App {
-    /// 入力イベントを処理し、対応するエミュレータ状態と外部出力を更新する。
+    /// フォーカス喪失時に押下中のキー・マウスボタンをすべて解放する。
     fn release_all_inputs(&mut self) {
         for scancode in self.keyboard.drain() {
             self.machine.input(InputEvent::Key {
@@ -243,10 +104,51 @@ impl App {
             });
         }
     }
+
+    /// 1フレーム実行後に映像・音声・MIDI出力を各サブシステムへ反映する。
+    fn step_and_present(&mut self) {
+        self.machine.run_frame();
+        if let Some(audio) = &self.audio {
+            audio.enqueue(self.machine.audio_samples());
+        }
+        self.machine.clear_audio();
+        let midi = self.machine.drain_midi();
+        if let Some(output) = &mut self.midi {
+            output.send(midi);
+        }
+        let revision = self.machine.framebuffer_revision();
+        if !self.needs_redraw && revision == self.rendered_revision {
+            return;
+        }
+        let upload_needed = revision != self.rendered_revision;
+        let dirty_y = if upload_needed && self.rendered_revision.wrapping_add(1) == revision {
+            self.machine.framebuffer_dirty_y()
+        } else {
+            None
+        };
+        let (width, height) = self.machine.screen_dimensions();
+        if let Some(renderer) = &mut self.renderer {
+            match renderer.render_region(
+                self.machine.framebuffer(),
+                width,
+                height,
+                dirty_y,
+                upload_needed,
+            ) {
+                Ok(true) => {
+                    self.rendered_revision = revision;
+                    self.needs_redraw = false;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    log::error!("render error: {error:#}");
+                }
+            }
+        }
+    }
 }
 
 impl ApplicationHandler for App {
-    /// 対象機能の実行状態を切り替え、関連リソースを整合させる。
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -282,7 +184,6 @@ impl ApplicationHandler for App {
         }
     }
 
-    /// ウィンドウ入力・リサイズ・再描画要求を各サブシステムへ配送する。
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
@@ -294,44 +195,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::RedrawRequested => {
-                self.machine.run_frame();
-                let samples = self.machine.drain_audio();
-                if let Some(audio) = &self.audio {
-                    audio.enqueue(samples);
-                }
-                let midi = self.machine.drain_midi();
-                if let Some(output) = &mut self.midi {
-                    output.send(midi);
-                }
-                let revision = self.machine.framebuffer_revision();
-                if self.needs_redraw || revision != self.rendered_revision {
-                    let upload_needed = revision != self.rendered_revision;
-                    let dirty_y =
-                        if upload_needed && self.rendered_revision.wrapping_add(1) == revision {
-                            self.machine.framebuffer_dirty_y()
-                        } else {
-                            None
-                        };
-                    let (width, height) = self.machine.screen_dimensions();
-                    if let Some(renderer) = &mut self.renderer {
-                        match renderer.render_region(
-                            self.machine.framebuffer(),
-                            width,
-                            height,
-                            dirty_y,
-                            upload_needed,
-                        ) {
-                            Ok(true) => {
-                                self.rendered_revision = revision;
-                                self.needs_redraw = false;
-                            }
-                            Ok(false) => {}
-                            Err(error) => {
-                                log::error!("render error: {error:#}");
-                            }
-                        }
-                    }
-                }
+                self.step_and_present();
                 const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 60);
                 self.next_frame += FRAME;
                 let now = Instant::now();
@@ -378,7 +242,6 @@ impl ApplicationHandler for App {
         }
     }
 
-    /// デバイス由来の入力イベントをエミュレータ操作へ変換する。
     fn device_event(
         &mut self,
         _event_loop: &ActiveEventLoop,
@@ -393,7 +256,6 @@ impl ApplicationHandler for App {
         }
     }
 
-    /// イベント待機前に次のフレーム描画を要求する。
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         if now >= self.next_frame {
@@ -406,9 +268,9 @@ impl ApplicationHandler for App {
     }
 }
 
-/// アプリケーションを初期化し、実行に必要な各コンポーネントを起動する。
 fn main() -> anyhow::Result<()> {
     env_logger::init();
+    let opts = parse_cli_options();
 
     let event_loop = EventLoop::new()?;
     let audio = match AudioOutput::new() {
@@ -418,7 +280,10 @@ fn main() -> anyhow::Result<()> {
             None
         }
     };
-    let mut config = MachineConfig::default();
+    let mut config = MachineConfig {
+        model: opts.model,
+        ..MachineConfig::default()
+    };
     if let Some(audio) = &audio {
         config.sample_rate = audio.sample_rate;
     }
@@ -429,8 +294,15 @@ fn main() -> anyhow::Result<()> {
             None
         }
     };
+    let mut machine = Machine::new(config)?;
+    machine.set_audio_output_enabled(audio.is_some());
+    machine.set_neptune_enabled(opts.neptune);
+    machine.set_virtual_gateway_enabled(opts.virtual_gateway);
+    machine.set_modem_enabled(opts.modem);
+    machine.set_joystick_kind(0, opts.joystick);
+
     let mut app = App {
-        machine: Machine::new(config)?,
+        machine,
         // GLES バックエンドでサーフェスを作るために必要 (取り出しは resumed 時)
         display_handle: Some(event_loop.owned_display_handle()),
         window: None,

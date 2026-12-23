@@ -1,10 +1,13 @@
 //! X68000エミュレータのwasm-bindgen API。
 #![cfg(target_arch = "wasm32")]
 
+use std::fmt::Write as _;
+
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
 use x68k_core::{
-    DriveId, InputEvent, Machine, MachineConfig, MachineModel, MediaFormat, RomKind, VideoOptions,
+    DriveId, InputEvent, JoystickKind, Machine, MachineConfig, MachineModel, MediaFormat,
+    ModemEvent, RomKind, VideoOptions,
 };
 use x68k_render::{RenderBackend, Renderer};
 
@@ -32,7 +35,7 @@ impl WebX68k {
         let renderer = Renderer::new_for_canvas(canvas.clone(), canvas.width(), canvas.height())
             .await
             .map_err(js_error)?;
-        let machine = Machine::new(MachineConfig {
+        let mut machine = Machine::new(MachineConfig {
             model,
             // 初代IPLには12MiB構成で媒体なし起動が
             // 致命errorへ入る既知問題がある。また既知gameは9MiBを超えて使わない。
@@ -41,7 +44,6 @@ impl WebX68k {
             ..MachineConfig::default()
         })
         .map_err(js_error)?;
-        let mut machine = machine;
         // Web Audioはユーザー操作まで開始できない。その間の無音PCM生成を省き、
         // guestのtimer/IRQだけを進める。
         machine.set_audio_output_enabled(false);
@@ -114,10 +116,7 @@ impl WebX68k {
                 self.rendered_revision = revision;
                 self.needs_redraw = false;
             }
-            Ok(false) => {
-                // Occluded / Outdated / Lost等で未描画のため、次回再試行できるよう
-                // needs_redraw を保持する。
-            }
+            Ok(false) => {}
             Err(error) => {
                 web_sys::console::error_1(&JsValue::from_str(&format!("render error: {error:#}")));
             }
@@ -195,7 +194,7 @@ impl WebX68k {
             .map_err(js_error)
     }
 
-    /// 対象を切り離し、保持していた媒体または入出力状態を更新する。
+    /// 媒体を排出し、変更済みイメージを返す。
     pub fn eject_media(
         &mut self,
         drive_kind: String,
@@ -206,14 +205,14 @@ impl WebX68k {
             .map_err(js_error)
     }
 
-    /// 現在の状態を外部で扱える形式へ変換して出力する。
+    /// 装着中の媒体イメージを書き出す。
     pub fn export_media(&self, drive_kind: String, drive_number: u8) -> Result<Vec<u8>, JsValue> {
         self.machine
             .export_media(parse_drive(&drive_kind, drive_number)?)
             .map_err(js_error)
     }
 
-    /// 内部状態をリセットし、関連する周辺機器を起動直後の状態へ戻す。
+    /// 内部状態をリセットする。
     pub fn reset(&mut self) {
         self.machine.reset();
         self.last_frame_timestamp = None;
@@ -221,33 +220,33 @@ impl WebX68k {
         self.needs_redraw = true;
     }
 
-    /// 指定値を内部状態へ反映し、依存する設定や派生値も更新する。
+    /// 一時停止状態を設定する。
     pub fn set_paused(&mut self, paused: bool) {
         self.machine.set_paused(paused);
     }
 
-    /// `is_paused` の条件が現在成立しているかを、副作用なく判定して返す。
+    /// 現在一時停止中かを返す。
     pub fn is_paused(&self) -> bool {
         self.machine.is_paused()
     }
 
-    /// 指定値を内部状態へ反映し、依存する設定や派生値も更新する。
+    /// キーボード入力を通知する。
     pub fn set_key(&mut self, scancode: u8, pressed: bool) {
         self.machine.input(InputEvent::Key { scancode, pressed });
     }
 
-    /// 指定値を内部状態へ反映し、依存する設定や派生値も更新する。
+    /// マウス相対移動を通知する。
     pub fn set_mouse_delta(&mut self, dx: i16, dy: i16) {
         self.machine.input(InputEvent::MouseMove { dx, dy });
     }
 
-    /// 指定値を内部状態へ反映し、依存する設定や派生値も更新する。
+    /// マウスボタン状態を通知する。
     pub fn set_mouse_button(&mut self, button: u8, pressed: bool) {
         self.machine
             .input(InputEvent::MouseButton { button, pressed });
     }
 
-    /// 指定値を内部状態へ反映し、依存する設定や派生値も更新する。
+    /// ジョイスティックボタン状態を通知する。
     pub fn set_joystick_button(&mut self, port: u8, button: u8, pressed: bool) {
         self.machine.input(InputEvent::JoystickButton {
             port,
@@ -256,10 +255,116 @@ impl WebX68k {
         });
     }
 
-    /// 指定値を内部状態へ反映し、依存する設定や派生値も更新する。
+    /// ジョイスティック軸値を通知する。
     pub fn set_joystick_axis(&mut self, port: u8, axis: u8, value: i16) {
         self.machine
             .input(InputEvent::JoystickAxis { port, axis, value });
+    }
+
+    /// ジョイスティックポートの拡張種別（`"standard"` / `"6button"` / `"cyberstick"`）を切り替える。
+    pub fn set_joystick_kind(&mut self, port: u8, kind: String) -> Result<(), JsValue> {
+        let kind = match kind.to_ascii_lowercase().as_str() {
+            "standard" | "2button" => JoystickKind::Standard2Button,
+            "6button" | "md6b" => JoystickKind::MegaDrive6Button,
+            "cyberstick" | "cz-8nj2" => JoystickKind::CyberStickAnalog,
+            _ => return Err(JsValue::from_str("unknown joystick kind")),
+        };
+        self.machine.set_joystick_kind(port, kind);
+        Ok(())
+    }
+
+    // --- 拡張ネットワーク（Neptune-X / RS-232C 仮想モデム）およびプリンタ ---
+
+    /// Neptune-X Ethernet ボードの装着状態を切り替える。
+    pub fn set_neptune_enabled(&mut self, enabled: bool) {
+        self.machine.set_neptune_enabled(enabled);
+    }
+
+    /// Neptune-X の組み込み仮想ゲートウェイ（ARP / ICMP Ping / DHCP）を切り替える。
+    pub fn set_virtual_gateway_enabled(&mut self, enabled: bool) {
+        self.machine.set_virtual_gateway_enabled(enabled);
+    }
+
+    /// Neptune-X の MAC アドレス文字列（`52:54:00:68:00:01`）を返す。
+    pub fn neptune_mac(&self) -> String {
+        let (_, _, mac, _, _) = self.machine.neptune_diagnostics();
+        format!(
+            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+        )
+    }
+
+    /// Neptune-X から送信された生 Ethernet フレーム群を `Array<Uint8Array>` として取り出す。
+    pub fn drain_ethernet_tx(&mut self) -> js_sys::Array {
+        let out = js_sys::Array::new();
+        for frame in self.machine.drain_ethernet_tx() {
+            out.push(&js_sys::Uint8Array::from(frame.as_slice()));
+        }
+        out
+    }
+
+    /// 外部ブリッジから受信した生 Ethernet フレームを Neptune-X へ投入する。
+    pub fn push_ethernet_rx(&mut self, frame: &[u8]) -> bool {
+        self.machine.push_ethernet_rx(frame)
+    }
+
+    /// Neptune-X の累計送信フレーム数を返す。
+    pub fn neptune_tx_packets(&self) -> u64 {
+        self.machine.neptune_diagnostics().3
+    }
+
+    /// Neptune-X の累計受信フレーム数を返す。
+    pub fn neptune_rx_packets(&self) -> u64 {
+        self.machine.neptune_diagnostics().4
+    }
+
+    /// RS-232C 仮想 Hayes AT モデムの有効・無効を切り替える。
+    pub fn set_modem_enabled(&mut self, enabled: bool) {
+        self.machine.set_modem_enabled(enabled);
+    }
+
+    /// RS-232C 仮想モデムのキャリア状態（外部ブリッジ接続／切断）を通知する。
+    pub fn set_modem_carrier(&mut self, connected: bool) {
+        self.machine.set_modem_carrier(connected);
+    }
+
+    /// RS-232C 仮想モデムがオンライン接続中かを返す。
+    pub fn modem_online(&self) -> bool {
+        self.machine.modem_status().1
+    }
+
+    /// RS-232C (Ch.A) の送信バイト列を `Uint8Array` として取り出す。
+    pub fn drain_serial_tx(&mut self) -> js_sys::Uint8Array {
+        let bytes = self.machine.drain_serial_tx();
+        js_sys::Uint8Array::from(bytes.as_slice())
+    }
+
+    /// RS-232C (Ch.A) へ受信バイト列を投入する。
+    pub fn push_serial_rx(&mut self, bytes: &[u8]) {
+        self.machine.push_serial_rx(bytes);
+    }
+
+    /// 仮想モデムのダイヤル／切断イベントを文字列配列（`"dial:<target>"` / `"hangup"`）で取り出す。
+    pub fn drain_modem_events(&mut self) -> js_sys::Array {
+        let out = js_sys::Array::new();
+        for event in self.machine.drain_modem_events() {
+            let text = match event {
+                ModemEvent::Dial(target) => format!("dial:{target}"),
+                ModemEvent::Hangup => "hangup".to_string(),
+            };
+            out.push(&JsValue::from_str(&text));
+        }
+        out
+    }
+
+    /// セントロニクス・プリンタポートへ蓄積された印字データを取り出す。
+    pub fn drain_printer(&mut self) -> Vec<u8> {
+        self.machine.drain_printer()
+    }
+
+    /// セントロニクス・プリンタポートの未回収バイト数を返す。
+    pub fn printer_buffered_len(&self) -> u32 {
+        self.machine.printer_buffered_len() as u32
     }
 
     /// 蓄積済みの音声PCMをWasm側の再アロケーションなしでFloat32Arrayへ取り出す。
@@ -290,19 +395,19 @@ impl WebX68k {
         out
     }
 
-    /// 蓄積済みの状態またはデータを取り出し、処理済みとして整理する。
+    /// 蓄積済みのMIDI出力バイト列を取り出す。
     pub fn drain_midi(&mut self) -> Vec<u8> {
         let bytes = self.machine.drain_midi();
         if self.midi_enabled { bytes } else { Vec::new() }
     }
 
-    /// `set_audio_enabled` の条件が現在成立しているかを、副作用なく判定して返す。
+    /// 音声出力の有効・無効を切り替える。
     pub fn set_audio_enabled(&mut self, enabled: bool) {
         self.audio_enabled = enabled;
         self.machine.set_audio_output_enabled(enabled);
     }
 
-    /// 指定値を内部状態へ反映し、依存する設定や派生値も更新する。
+    /// マスター音量を設定する。
     pub fn set_volume(&mut self, volume: f32) {
         self.volume = if volume.is_finite() {
             volume.clamp(0.0, 1.0)
@@ -311,12 +416,12 @@ impl WebX68k {
         };
     }
 
-    /// `set_midi_enabled` の条件が現在成立しているかを、副作用なく判定して返す。
+    /// MIDI出力の有効・無効を切り替える。
     pub fn set_midi_enabled(&mut self, enabled: bool) {
         self.midi_enabled = enabled;
     }
 
-    /// 指定値を内部状態へ反映し、依存する設定や派生値も更新する。
+    /// CRT表示オプションを更新する。
     pub fn set_video_options(
         &mut self,
         crt_enabled: bool,
@@ -336,38 +441,30 @@ impl WebX68k {
         self.needs_redraw = true;
     }
 
-    /// 現在の状態を外部で扱える形式へ変換して出力する。
+    /// 保存状態を書き出す。
     pub fn save_state(&self) -> Result<Vec<u8>, JsValue> {
         self.machine.save_state().map_err(js_error)
     }
 
-    /// 入力データを検証して読み込み、対応する実行状態へ反映する。
+    /// 保存状態を復元する。
     pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
         self.machine.load_state(bytes).map_err(js_error)?;
         self.needs_redraw = true;
         Ok(())
     }
 
-    /// 現在の状態を外部で扱える形式へ変換して出力する。
+    /// SRAMの内容を書き出す。
     pub fn export_sram(&self) -> Vec<u8> {
         self.machine.sram().to_vec()
     }
 
-    /// 入力データを検証して読み込み、対応する実行状態へ反映する。
+    /// SRAMの内容を復元する。
     pub fn load_sram(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
         self.machine.load_sram(bytes).map_err(js_error)
     }
 
-    /// 現在の状態や結果を利用者向けの診断情報として提示する。
+    /// 現在の実行状態とROM/媒体ハッシュを診断用JSONとして返す。
     pub fn diagnostics(&self) -> String {
-        // ROMや媒体そのものは含めず、再現に必要なhashと実行状態だけを出力する。
-        let hashes = self
-            .machine
-            .content_hashes()
-            .into_iter()
-            .map(|(slot, hash)| format!("{{\"slot\":\"{slot}\",\"sha256\":\"{}\"}}", hex(&hash)))
-            .collect::<Vec<_>>()
-            .join(",");
         let (width, height) = self.machine.screen_dimensions();
         let (cpu_pc, cpu_sr, cpu_stopped, cpu_sp, exception_pc) = self.machine.cpu_diagnostics();
         let (first_bus_fault, last_bus_fault, bus_fault_count) =
@@ -377,45 +474,128 @@ impl WebX68k {
         let (adpcm_writes, adpcm_starts, adpcm_dma_transfers, adpcm_playing, adpcm_buffered) =
             self.machine.adpcm_diagnostics();
         let [fdc_st0, fdc_st1, fdc_st2] = self.machine.fdc_result_status();
-        format!(
-            "{{\"version\":\"{}\",\"build\":\"{}\",\"model\":\"{}\",\"backend\":\"{}\",\"frame\":{},\"width\":{},\"height\":{},\"cpu_pc\":{},\"cpu_sr\":{},\"cpu_stopped\":{},\"cpu_sp\":{},\"exception_pc\":{},\"first_bus_fault\":{},\"last_bus_fault\":{},\"bus_fault_count\":{},\"fdc_commands\":{},\"fdc_sector_reads\":{},\"fdc_command\":{},\"fdc_status\":{},\"fdc_output\":{},\"fdc_st0\":{},\"fdc_st1\":{},\"fdc_st2\":{},\"adpcm_writes\":{},\"adpcm_starts\":{},\"adpcm_dma_transfers\":{},\"adpcm_playing\":{},\"adpcm_buffered\":{},\"mouse_buttons\":{},\"frame_sha256\":\"{}\",\"audio_peak\":{},\"content\":[{}]}}",
-            env!("CARGO_PKG_VERSION"),
-            option_env!("GITHUB_SHA").unwrap_or("local"),
-            self.machine.config().model.name(),
-            self.backend_name(),
-            self.machine.frame_count(),
-            width,
-            height,
-            cpu_pc,
-            cpu_sr,
-            cpu_stopped,
-            cpu_sp,
-            exception_pc.map_or("null".to_string(), |pc| pc.to_string()),
-            first_bus_fault.map_or("null".to_string(), |address| address.to_string()),
-            last_bus_fault.map_or("null".to_string(), |address| address.to_string()),
-            bus_fault_count,
-            fdc_commands,
-            fdc_sector_reads,
-            fdc_command,
-            fdc_status,
-            fdc_output,
-            fdc_st0,
-            fdc_st1,
-            fdc_st2,
-            adpcm_writes,
-            adpcm_starts,
-            adpcm_dma_transfers,
-            adpcm_playing,
-            adpcm_buffered,
-            self.machine.mouse_buttons_diagnostics(),
-            hex(&self.machine.framebuffer_hash()),
-            self.last_audio_peak,
-            hashes,
-        )
+        let (neptune_enabled, _, _, neptune_tx_packets, neptune_rx_packets) =
+            self.machine.neptune_diagnostics();
+        let (modem_enabled, modem_online) = self.machine.modem_status();
+
+        let mut json = JsonObject::new();
+        json.str_field("version", env!("CARGO_PKG_VERSION"));
+        json.str_field("build", option_env!("GITHUB_SHA").unwrap_or("local"));
+        json.str_field("model", self.machine.config().model.name());
+        json.str_field("backend", &self.backend_name());
+        json.num_field("frame", self.machine.frame_count());
+        json.num_field("width", width);
+        json.num_field("height", height);
+        json.num_field("cpu_pc", cpu_pc);
+        json.num_field("cpu_sr", cpu_sr);
+        json.bool_field("cpu_stopped", cpu_stopped);
+        json.num_field("cpu_sp", cpu_sp);
+        json.opt_u32_field("exception_pc", exception_pc);
+        json.opt_u32_field("first_bus_fault", first_bus_fault);
+        json.opt_u32_field("last_bus_fault", last_bus_fault);
+        json.num_field("bus_fault_count", bus_fault_count);
+        json.num_field("fdc_commands", fdc_commands);
+        json.num_field("fdc_sector_reads", fdc_sector_reads);
+        json.num_field("fdc_command", fdc_command);
+        json.num_field("fdc_status", fdc_status);
+        json.num_field("fdc_output", fdc_output);
+        json.num_field("fdc_st0", fdc_st0);
+        json.num_field("fdc_st1", fdc_st1);
+        json.num_field("fdc_st2", fdc_st2);
+        json.num_field("adpcm_writes", adpcm_writes);
+        json.num_field("adpcm_starts", adpcm_starts);
+        json.num_field("adpcm_dma_transfers", adpcm_dma_transfers);
+        json.bool_field("adpcm_playing", adpcm_playing);
+        json.num_field("adpcm_buffered", adpcm_buffered);
+        json.num_field("mouse_buttons", self.machine.mouse_buttons_diagnostics());
+        json.str_field("frame_sha256", &hex(&self.machine.framebuffer_hash()));
+        json.num_field("audio_peak", self.last_audio_peak);
+        json.bool_field("neptune_enabled", neptune_enabled);
+        json.num_field("neptune_tx_packets", neptune_tx_packets);
+        json.num_field("neptune_rx_packets", neptune_rx_packets);
+        json.bool_field("modem_enabled", modem_enabled);
+        json.bool_field("modem_online", modem_online);
+        json.num_field("printer_buffered", self.machine.printer_buffered_len());
+
+        let hashes = self
+            .machine
+            .content_hashes()
+            .into_iter()
+            .map(|(slot, hash)| format!("{{\"slot\":\"{slot}\",\"sha256\":\"{}\"}}", hex(&hash)))
+            .collect::<Vec<_>>()
+            .join(",");
+        json.raw_field("content", &format!("[{hashes}]"));
+        json.finish()
     }
 }
 
-/// 16進文字列を検証し、対応するバイト列へ復号する。
+/// 依存クレートを増やさずに診断JSONを安全に組み立てる軽量ビルダー。
+struct JsonObject {
+    buf: String,
+    first: bool,
+}
+
+impl JsonObject {
+    fn new() -> Self {
+        Self {
+            buf: String::from("{"),
+            first: true,
+        }
+    }
+
+    fn push_key(&mut self, key: &str) {
+        if !self.first {
+            self.buf.push(',');
+        }
+        self.first = false;
+        let _ = write!(self.buf, "\"{key}\":");
+    }
+
+    fn str_field(&mut self, key: &str, value: &str) {
+        self.push_key(key);
+        self.buf.push('"');
+        for ch in value.chars() {
+            match ch {
+                '"' => self.buf.push_str("\\\""),
+                '\\' => self.buf.push_str("\\\\"),
+                c => self.buf.push(c),
+            }
+        }
+        self.buf.push('"');
+    }
+
+    fn num_field(&mut self, key: &str, value: impl std::fmt::Display) {
+        self.push_key(key);
+        let _ = write!(self.buf, "{value}");
+    }
+
+    fn bool_field(&mut self, key: &str, value: bool) {
+        self.push_key(key);
+        self.buf.push_str(if value { "true" } else { "false" });
+    }
+
+    fn opt_u32_field(&mut self, key: &str, value: Option<u32>) {
+        self.push_key(key);
+        match value {
+            Some(v) => {
+                let _ = write!(self.buf, "{v}");
+            }
+            None => self.buf.push_str("null"),
+        }
+    }
+
+    fn raw_field(&mut self, key: &str, raw: &str) {
+        self.push_key(key);
+        self.buf.push_str(raw);
+    }
+
+    fn finish(mut self) -> String {
+        self.buf.push('}');
+        self.buf
+    }
+}
+
+/// バイト列を小文字16進文字列へ変換する。
 fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(bytes.len() * 2);
@@ -426,7 +606,6 @@ fn hex(bytes: &[u8]) -> String {
     output
 }
 
-/// 入力を解析し、後続処理で利用できる正規化済みの結果を返す。
 fn parse_model(value: &str) -> Result<MachineModel, JsValue> {
     match value.to_ascii_lowercase().as_str() {
         "x68000" | "10mhz" => Ok(MachineModel::X68000),
@@ -436,7 +615,6 @@ fn parse_model(value: &str) -> Result<MachineModel, JsValue> {
     }
 }
 
-/// 入力を解析し、後続処理で利用できる正規化済みの結果を返す。
 fn parse_drive(kind: &str, number: u8) -> Result<DriveId, JsValue> {
     match kind {
         "floppy" => Ok(DriveId::Floppy(number)),
@@ -445,7 +623,6 @@ fn parse_drive(kind: &str, number: u8) -> Result<DriveId, JsValue> {
     }
 }
 
-/// 入力を解析し、後続処理で利用できる正規化済みの結果を返す。
 fn parse_format(value: &str) -> Result<MediaFormat, JsValue> {
     match value.to_ascii_lowercase().as_str() {
         // .2HDはXDFと同じ1232KiB raw 2HD imageとして流通している別拡張子。
@@ -457,7 +634,6 @@ fn parse_format(value: &str) -> Result<MediaFormat, JsValue> {
     }
 }
 
-/// Rust側のエラーを内容を失わないJavaScript例外へ変換する。
 fn js_error(error: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&error.to_string())
 }

@@ -1,47 +1,52 @@
 import init, { WebX68k } from "./wasm/x68k_wasm.js";
-import { createDiagnosticHdf, createDiagnosticIpl, createDiagnosticXdf } from "./diagnostic.js";
 import {
-  decodeKeyMap,
+  fetchVerifiedSharpAsset,
+  human302,
+  persistRom,
+  romStorageKey,
+  sharpAssets,
+  type RomTarget,
+} from "./assets.js";
+import { createDiagnosticHdf, createDiagnosticIpl, createDiagnosticXdf } from "./diagnostic.js";
+import { GamepadController } from "./gamepad.js";
+import {
   defaultKeyMap,
   encodeKeyMap,
   isKeyMap,
   PressedKeyState,
 } from "./keyboard.js";
-import { GamepadController } from "./gamepad.js";
+import { MidiParser } from "./midi.js";
+import { ModemBridge, NeptuneBridge } from "./network.js";
+import { restoreUiSettings, saveUiSettings, type SettingsElements } from "./settings.js";
 import { BrowserBinaryStore } from "./storage.js";
 
-type RomTarget = "ipl" | "cgrom" | "scsi";
 type LoadTarget = RomTarget | `fdd${0 | 1 | 2 | 3}` | "hdd0" | "state";
-// wasm-pack生成物がエディタ上で一世代古くても、Rust側の安定公開APIを型として
-// 保持する。実体の存在はPages E2Eで検証する。
+
+// wasm-pack生成物がエディタ上で一世代古くても、Rust側の安定公開APIを型として保持する。
 type Emulator = Omit<WebX68k, "frame"> & {
-  /** 実機時間の1フレームを進めた場合にtrueを返す。 */
   frame(timestamp: number): boolean;
-  /** 起動後に処理したエミュレーションフレーム数を返す。 */
   frame_number(): bigint;
-  /** 現在の論理解像度の横幅をピクセル単位で返す。 */
   screen_width(): number;
-  /** 現在の論理解像度の縦幅をピクセル単位で返す。 */
   screen_height(): number;
-  /** SRAM内容が書き換わるたびに増える世代番号を返す。 */
   sram_revision(): bigint;
-  /** Web音声出力へ適用するマスター音量を更新する。 */
   set_volume(volume: number): void;
+  set_joystick_kind(port: number, kind: string): void;
+  set_neptune_enabled(enabled: boolean): void;
+  set_virtual_gateway_enabled(enabled: boolean): void;
+  neptune_mac(): string;
+  drain_ethernet_tx(): Uint8Array[];
+  push_ethernet_rx(frame: Uint8Array): boolean;
+  neptune_tx_packets(): bigint;
+  neptune_rx_packets(): bigint;
+  set_modem_enabled(enabled: boolean): void;
+  set_modem_carrier(connected: boolean): void;
+  modem_online(): boolean;
+  drain_serial_tx(): Uint8Array;
+  push_serial_rx(bytes: Uint8Array): void;
+  drain_modem_events(): string[];
+  drain_printer(): Uint8Array;
+  printer_buffered_len(): number;
 };
-
-let keyMap: Record<string, number> = { ...defaultKeyMap };
-const pressedKeys = new PressedKeyState();
-const pressedMouseButtons = new Set<number>();
-
-/** ブラウザのマウスボタン番号をX68000 SCCのボタン順へ変換する。 */
-function x68kMouseButton(button: number): number | undefined {
-  // Browser: left=0, middle=1, right=2. X68000 packet: left=0, right=1,
-  // middle=2. Native frontendと同じ順序へ変換してからSCCへ渡す。
-  if (button === 0) return 0;
-  if (button === 2) return 1;
-  if (button === 1) return 2;
-  return undefined;
-}
 
 /** 必須のDOM要素をIDで取得し、期待する要素型として返す。 */
 const $ = <T extends HTMLElement>(id: string): T => {
@@ -50,6 +55,15 @@ const $ = <T extends HTMLElement>(id: string): T => {
   return element as T;
 };
 
+/** ブラウザのマウスボタン番号をX68000 SCCのボタン順へ変換する。 */
+function x68kMouseButton(button: number): number | undefined {
+  if (button === 0) return 0;
+  if (button === 2) return 1;
+  if (button === 1) return 2;
+  return undefined;
+}
+
+// --- DOM参照キャッシュ ---
 const canvas = $<HTMLCanvasElement>("screen");
 const screenViewport = $<HTMLDivElement>("screen-viewport");
 const status = $<HTMLParagraphElement>("status");
@@ -70,7 +84,49 @@ const gamepadDeadzoneInput = $<HTMLInputElement>("gamepad-deadzone");
 const gamepadButtonsInput = $<HTMLInputElement>("gamepad-buttons");
 const gamepadStatusSpan = $<HTMLSpanElement>("gamepad-status");
 const stateSlotSelect = $<HTMLSelectElement>("state-slot");
+const neptuneEnabledInput = $<HTMLInputElement>("neptune-enabled");
+const neptuneGatewayInput = $<HTMLInputElement>("neptune-gateway");
+const neptuneRelayInput = $<HTMLInputElement>("neptune-relay");
+const neptuneConnectButton = $<HTMLButtonElement>("neptune-connect");
+const neptuneStatusSpan = $<HTMLSpanElement>("neptune-status");
+const neptuneMacSpan = $<HTMLSpanElement>("neptune-mac");
+const neptunePacketsSpan = $<HTMLSpanElement>("neptune-packets");
+const modemEnabledInput = $<HTMLInputElement>("modem-enabled");
+const modemRelayInput = $<HTMLInputElement>("modem-relay");
+const modemStatusSpan = $<HTMLSpanElement>("modem-status");
+const joystickKindSelect = $<HTMLSelectElement>("joystick-kind");
+const printerBytesSpan = $<HTMLSpanElement>("printer-bytes");
+const settingsElements: SettingsElements = {
+  model,
+  volume: volumeInput,
+  crt: crtInput,
+  scanline: scanlineInput,
+  mask: maskInput,
+  curvature: curvatureInput,
+  displaySize: displaySizeSelect,
+  gamepadIndex: gamepadIndexSelect,
+  gamepadPort: gamepadPortSelect,
+  gamepadDeadzone: gamepadDeadzoneInput,
+  gamepadButtons: gamepadButtonsInput,
+  neptuneEnabled: neptuneEnabledInput,
+  neptuneGateway: neptuneGatewayInput,
+  neptuneRelay: neptuneRelayInput,
+  modemEnabled: modemEnabledInput,
+  modemRelay: modemRelayInput,
+  joystickKind: joystickKindSelect,
+  keymap: $<HTMLTextAreaElement>("keymap"),
+};
+
+// --- アプリケーション状態 ---
 const autoPauseAfterFirstFrame = new URLSearchParams(location.search).get("autopause") === "1";
+const pressedKeys = new PressedKeyState();
+const pressedMouseButtons = new Set<number>();
+const mountedNames = new Map<LoadTarget, string>();
+const browserStore = new BrowserBinaryStore("wasm-68k", "data");
+const gamepadController = new GamepadController();
+const midiParser = new MidiParser();
+
+let keyMap: Record<string, number> = { ...defaultKeyMap };
 let emulator: Emulator;
 let emulatorReady = false;
 let loadTarget: LoadTarget = "ipl";
@@ -85,109 +141,31 @@ let lastScreenWidth = 0;
 let lastScreenHeight = 0;
 let lastSavedSramRevision = -1n;
 let lastGamepadStatus = "未接続";
+let lastPacketLabel = "0/0";
+let lastPrinterBytes = 0;
 let connectedGamepadCount = 0;
 let assetLoadInProgress = false;
 let createEmulatorChain: Promise<void> = Promise.resolve();
-const mountedNames = new Map<LoadTarget, string>();
-const browserStore = new BrowserBinaryStore("wasm-68k", "data");
-const gamepadController = new GamepadController();
 
-const sharpAssets = {
-  x68000: {
-    ipl: { name: "IPLROM.DAT", size: 131_072, sha256: "8ead1d0f4ebb9c59a7fa118596f819e191c310442a00c56ab5ec5e9e7a189677" },
-  },
-  xvi: {
-    ipl: { name: "IPLROMXV.DAT", size: 131_072, sha256: "743436ba571b73ba7d9e12cde2767d05f2885e1ec275fbc3cd0904994675b79a" },
-  },
-  x68030: {
-    ipl: { name: "IPLROM30.DAT", size: 131_072, sha256: "bdba942ab9c633a3172fbf1a8579849df52c0eeb0da8a3411402f4564d035a27" },
-  },
-} as const;
-const human302 = {
-  name: "HUMAN302.XDF",
-  size: 1_261_568,
-  sha256: "bc814dab949f517ec3fb5b5b0e71f2adb468107ae0c431ee92ec38b30b031833",
-} as const;
+const neptuneBridge = new NeptuneBridge((text) => {
+  neptuneStatusSpan.textContent = text;
+  neptuneConnectButton.textContent = neptuneBridge.active ? "LAN切断" : "LAN接続";
+});
+const modemBridge = new ModemBridge(
+  (text) => { modemStatusSpan.textContent = text; },
+  () => modemRelayInput.value,
+);
 
-class MidiParser {
-  private runningStatus: number | undefined;
-  private message: number[] = [];
-  private expected = 0;
-  private sysex = false;
-
-  /** 入力を処理待ちキューへ追加し、後続処理で利用できるようにする。 */
-  push(bytes: Uint8Array): number[][] {
-    const complete: number[][] = [];
-    for (const byte of bytes) {
-      if (byte >= 0xf8) {
-        complete.push([byte]);
-        continue;
-      }
-      if (this.sysex) {
-        this.message.push(byte);
-        if (byte === 0xf7) {
-          // Web MIDIはsysex権限を要求しないため、SysExだけ安全に破棄する。
-          this.message = [];
-          this.sysex = false;
-        }
-        continue;
-      }
-      if ((byte & 0x80) !== 0) {
-        this.message = [byte];
-        this.expected = midiMessageLength(byte);
-        this.sysex = byte === 0xf0;
-        this.runningStatus = byte < 0xf0 ? byte : undefined;
-        if (this.expected === 1) complete.push(this.takeMessage());
-        continue;
-      }
-      if (this.message.length === 0 && this.runningStatus !== undefined) {
-        this.message.push(this.runningStatus);
-        this.expected = midiMessageLength(this.runningStatus);
-      }
-      if (this.message.length !== 0) {
-        this.message.push(byte);
-        if (this.message.length === this.expected) complete.push(this.takeMessage());
-      }
-    }
-    return complete;
-  }
-
-  /** 蓄積済みの状態またはデータを取り出し、処理済みとして整理する。 */
-  private takeMessage(): number[] {
-    const message = this.message;
-    this.message = [];
-    return message;
-  }
-}
-
-/** MIDIステータスバイトからメッセージ全体のバイト数を返す。 */
-function midiMessageLength(statusByte: number): number {
-  if ((statusByte >= 0x80 && statusByte <= 0xbf) ||
-      (statusByte >= 0xe0 && statusByte <= 0xef) || statusByte === 0xf2) return 3;
-  if ((statusByte >= 0xc0 && statusByte <= 0xdf) || statusByte === 0xf1 || statusByte === 0xf3) return 2;
-  return statusByte === 0xf0 ? Number.MAX_SAFE_INTEGER : 1;
-}
-
-const midiParser = new MidiParser();
-
-/** 現在の状態や結果を利用者向けの診断情報として提示する。 */
+/** ステータスバーへメッセージを表示する。 */
 function message(text: string, error = false): void {
   status.textContent = text;
   status.classList.toggle("error", error);
 }
 
-/** 対象のメモリまたはレジスタを読み取り、現在値を呼び出し側へ返す。 */
-async function fetchVerifiedSharpAsset(asset: { name: string; size: number; sha256: string }): Promise<Uint8Array> {
-  const response = await fetch(`${import.meta.env.BASE_URL}sharp/${asset.name}`);
-  if (!response.ok) throw new Error(`${asset.name}の取得に失敗しました (${response.status})`);
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  if (bytes.byteLength !== asset.size) {
-    throw new Error(`${asset.name}のサイズが公式配布物と一致しません`);
-  }
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
-  const actual = [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-  if (actual !== asset.sha256) throw new Error(`${asset.name}のSHA-256が公式配布物と一致しません`);
-  return bytes;
+/** 発生したエラーをコンソールとステータスバーへ出力する。 */
+function showError(error: unknown): void {
+  console.error(error);
+  message(String(error), true);
 }
 
 /** 公式IPLとHuman68k媒体を取得・検証し、FDDから起動する。 */
@@ -199,8 +177,7 @@ async function bootOfficialHuman68k(): Promise<void> {
   button.disabled = true;
   assetLoadInProgress = true;
   resetAudioBuffer();
-  // 25MHzプロファイルのframe実行がfetch/hash検証のPromiseを飢餓させないよう、
-  // 資産の検証中だけコアを停止する。
+  // 25MHzプロファイルのframe実行がfetch/hash検証のPromiseを飢餓させないよう一時停止する。
   emulator.set_paused(true);
   message("Sharp公式IPL・Human68k 3.02を検証しています…");
   try {
@@ -214,12 +191,12 @@ async function bootOfficialHuman68k(): Promise<void> {
     emulator.mount_media("floppy", 0, "xdf", disk, true);
     mountedNames.set("fdd0", human302.name);
     $<HTMLSpanElement>("fdd0-name").textContent = human302.name;
-    $<HTMLInputElement>("write-protect").checked = true;
+    writeProtectInput.checked = true;
     message("公式媒体を接続しました。IPLをリセットしています…");
     emulator.load_rom("ipl", ipl);
-    await persistRom("ipl", sharpAssets[selected].ipl.name, ipl);
+    await persistRom(browserStore, activeModel, "ipl", sharpAssets[selected].ipl.name, ipl);
     emulator.set_paused(autoPauseAfterFirstFrame);
-    $<HTMLButtonElement>("pause").textContent = autoPauseAfterFirstFrame ? "再開" : "一時停止";
+    pauseButton.textContent = autoPauseAfterFirstFrame ? "再開" : "一時停止";
     started = true;
     canvas.dataset.machineFrame = "0";
     $<HTMLSpanElement>("ipl-name").textContent = sharpAssets[selected].ipl.name;
@@ -244,11 +221,11 @@ function scheduleCreateEmulator(): Promise<void> {
   return next;
 }
 
-/** 必要な構成要素を生成し、呼び出し側が利用できる形で返す。 */
+/** Wasmエミュレータインスタンスを生成し、保存ROM・SRAM・拡張機器設定を反映する。 */
 async function createEmulator(): Promise<void> {
-  // Wasm surface生成のawait中に、破棄済みインスタンスをanimateが呼ばないようにする。
   emulatorReady = false;
   resetAudioBuffer();
+  modemBridge.disconnect();
   canvas.dataset.emulatorReady = "false";
   backend.textContent = "初期化中…";
   if (emulator) {
@@ -268,7 +245,6 @@ async function createEmulator(): Promise<void> {
   lastScreenWidth = 0;
   lastScreenHeight = 0;
   emulator = await WebX68k.create(canvas, model.value) as Emulator;
-  // 機種切替ではROMは新しいMachineへ引き継がれないため、表示ラベルも初期化する。
   $<HTMLSpanElement>("ipl-name").textContent = "未読込";
   $<HTMLSpanElement>("cgrom-name").textContent = "未読込";
   $<HTMLSpanElement>("scsi-name").textContent = "未読込";
@@ -286,6 +262,8 @@ async function createEmulator(): Promise<void> {
   const restoredRoms = await restoreRoms();
   if (audioEnabled) emulator.set_audio_enabled(true);
   if (midiOutput) emulator.set_midi_enabled(true);
+  applyExpansionOptions();
+  neptuneMacSpan.textContent = emulator.neptune_mac();
   backend.textContent = `${emulator.model_name()} · ${emulator.backend_name()}`;
   emulatorReady = true;
   canvas.dataset.emulatorReady = "true";
@@ -295,6 +273,15 @@ async function createEmulator(): Promise<void> {
   message(restoredRoms.length
     ? `保存ROMを復元しました: ${restoredRoms.join(" / ")}`
     : "準備完了。IPLを読み込むか、内蔵の診断IPLを起動してください。");
+}
+
+/** UI上の拡張機器設定（Neptune-X / モデム / ジョイスティック種別）をコアへ同期する。 */
+function applyExpansionOptions(): void {
+  if (!emulator) return;
+  emulator.set_neptune_enabled(neptuneEnabledInput.checked);
+  emulator.set_virtual_gateway_enabled(neptuneGatewayInput.checked);
+  emulator.set_modem_enabled(modemEnabledInput.checked);
+  emulator.set_joystick_kind(0, joystickKindSelect.value);
 }
 
 /** 論理解像度と表示領域から整数倍率を選び、1論理ピクセルを崩さず表示する。 */
@@ -309,16 +296,13 @@ function fitCanvas(): void {
     cssWidth = 768;
     cssHeight = 512;
   } else if (mode === "auto") {
-    // Fractional stretchは1画素の幅を不均一にする。入る範囲の整数倍だけを使い、
-    // 1倍未満になる狭い画面では縮小せずscrollできるようにする。
     const scale = Math.max(1, Math.floor(screenViewport.clientWidth / nativeWidth));
     cssWidth = nativeWidth * scale;
     cssHeight = nativeHeight * scale;
   }
   canvas.style.width = `${cssWidth}px`;
   canvas.style.height = `${cssHeight}px`;
-  // CRT効果が無効のときは最近傍整数倍拡大（CSS image-rendering: pixelated）に任せ、
-  // GPUサーフェスを論理解像度そのままに保つことでフラグメント処理とVRAM消費を最小化する。
+  // CRT効果が無効のときはCSS pixelated拡大に任せ、GPUサーフェスを論理解像度に保つ。
   let width: number;
   let height: number;
   if (crtInput.checked) {
@@ -339,7 +323,7 @@ function fitCanvas(): void {
   }
 }
 
-/** 指定値を内部状態へ反映し、依存する設定や派生値も更新する。 */
+/** CRT表示設定をコア・レンダラへ反映する。 */
 function updateVideoOptions(): void {
   if (!emulatorReady) return;
   emulator.set_video_options(
@@ -350,12 +334,12 @@ function updateVideoOptions(): void {
   );
 }
 
-/** 入力を解析し、後続処理で利用できる正規化済みの結果を返す。 */
+/** ファイル名から小文字の拡張子を取り出す。 */
 function extension(name: string): string {
   return name.toLowerCase().split(".").pop() ?? "";
 }
 
-/** 入力データを検証して読み込み、対応する実行状態へ反映する。 */
+/** ユーザー指定ファイルを対象スロット（ROM / 媒体 / 保存状態）へ読み込む。 */
 async function loadFile(file: File, target: LoadTarget): Promise<void> {
   if (!emulatorReady) return;
   const bytes = new Uint8Array(await file.arrayBuffer());
@@ -371,7 +355,7 @@ async function loadFile(file: File, target: LoadTarget): Promise<void> {
     emulator.load_rom(target, bytes);
     $<HTMLSpanElement>(`${target}-name`).textContent = file.name;
     if (target === "cgrom") $<HTMLParagraphElement>("cgrom-hint").hidden = true;
-    await persistRom(target, file.name, bytes);
+    await persistRom(browserStore, activeModel, target, file.name, bytes);
     message(`${target.toUpperCase()}を読み込み、次回用に保存しました: ${file.name}`);
     return;
   }
@@ -398,7 +382,7 @@ function mediaTarget(target: LoadTarget): { kind: "floppy" | "hard-disk"; drive:
   throw new Error(`${target} is not a media drive`);
 }
 
-/** 現在の状態を外部で扱える形式へ変換して出力する。 */
+/** 装着中の変更済み媒体イメージをダウンロード書き出しする。 */
 function exportMounted(target: LoadTarget): void {
   if (!emulatorReady) return;
   const { kind, drive } = mediaTarget(target);
@@ -408,7 +392,7 @@ function exportMounted(target: LoadTarget): void {
   message(`${target.toUpperCase()}の変更媒体を書き出しました`);
 }
 
-/** 対象を切り離し、保持していた媒体または入出力状態を更新する。 */
+/** 装着中の媒体を排出する（自動ダウンロードは行わない）。 */
 function ejectMounted(target: LoadTarget): void {
   if (!emulatorReady) return;
   const { kind, drive } = mediaTarget(target);
@@ -418,7 +402,7 @@ function ejectMounted(target: LoadTarget): void {
   message(`${target.toUpperCase()}を排出しました（自動書出しなし）`);
 }
 
-/** 入力を解析し、後続処理で利用できる正規化済みの結果を返す。 */
+/** D&Dされたファイル名から装着先スロットを推定する。 */
 function inferTarget(file: File): LoadTarget {
   const lower = file.name.toLowerCase();
   if (lower.includes("cgrom")) return "cgrom";
@@ -432,7 +416,7 @@ function inferTarget(file: File): LoadTarget {
   return "fdd0";
 }
 
-/** 対象機能の実行状態を切り替え、関連リソースを整合させる。 */
+/** Web Audio (AudioWorklet) を開始し、PCM出力を有効化する。 */
 async function startAudio(): Promise<void> {
   if (!emulatorReady) return;
   if (!audioContext) {
@@ -449,12 +433,12 @@ async function startAudio(): Promise<void> {
   $<HTMLButtonElement>("audio").textContent = "音声有効";
 }
 
-/** 内部状態をリセットし、関連する周辺機器を起動直後の状態へ戻す。 */
+/** AudioWorkletのリングバッファを破棄する。 */
 function resetAudioBuffer(): void {
   audioNode?.port.postMessage({ type: "reset" });
 }
 
-/** 対象機能の実行状態を切り替え、関連リソースを整合させる。 */
+/** Web MIDI APIの出力ポートを有効化する。 */
 async function enableMidi(): Promise<void> {
   if (!emulatorReady) return;
   if (!("requestMIDIAccess" in navigator)) throw new Error("Web MIDIはこのブラウザで利用できません");
@@ -485,7 +469,7 @@ function refreshGamepadCount(): void {
   }
 }
 
-/** 現在の状態を調べ、次の処理時点または利用可能な結果を返す。 */
+/** ゲームパッド入力をポーリングしてPPIへ配送する。 */
 function pollGamepad(): void {
   if (connectedGamepadCount === 0 || !("getGamepads" in navigator)) return;
   const pads = navigator.getGamepads();
@@ -502,12 +486,12 @@ function pollGamepad(): void {
   }
 }
 
-/** 入力イベントを処理し、対応するエミュレータ状態と外部出力を更新する。 */
+/** 押下中のゲームパッド入力をすべて解放する。 */
 function releaseGamepad(): void {
   gamepadController.release(emulatorReady ? emulator : undefined);
 }
 
-/** 現在の状態を外部で扱える形式へ変換して出力する。 */
+/** バイト列または文字列をブラウザからファイルとしてダウンロードする。 */
 function download(name: string, bytes: string | Uint8Array, type = "application/octet-stream"): void {
   let part: BlobPart;
   if (typeof bytes === "string") {
@@ -524,30 +508,15 @@ function download(name: string, bytes: string | Uint8Array, type = "application/
   setTimeout(() => URL.revokeObjectURL(link.href), 0);
 }
 
-/** 機種とROM種別からIndexedDBで衝突しない保存キーを組み立てる。 */
-function romStorageKey(kind: RomTarget, suffix = "bytes", modelScope = activeModel): string {
-  const scope = kind === "cgrom" ? "shared" : modelScope;
-  return `rom:${kind}:${scope}:${suffix}`;
-}
-
-/** 利用者が選んだROMと表示名を次回起動用にブラウザ内へ保存する。 */
-async function persistRom(kind: RomTarget, name: string, bytes: Uint8Array): Promise<void> {
-  await Promise.all([
-    browserStore.put(romStorageKey(kind), bytes),
-    browserStore.put(romStorageKey(kind, "name"), new TextEncoder().encode(name)),
-  ]);
-}
-
-/** 入力データを検証して読み込み、対応する実行状態へ反映する。 */
+/** IndexedDBに保存済みのROMを復元する。 */
 async function restoreRoms(): Promise<string[]> {
   const restored: string[] = [];
-  // IPLはload時にresetするため、他のROMとSRAMを接続した後に最後に復元する。
   for (const kind of ["cgrom", "scsi", "ipl"] as const) {
-    const bytes = await browserStore.get(romStorageKey(kind)).catch(() => undefined);
+    const bytes = await browserStore.get(romStorageKey(kind, activeModel)).catch(() => undefined);
     if (!bytes) continue;
     try {
       emulator.load_rom(kind, bytes);
-      const savedName = await browserStore.get(romStorageKey(kind, "name")).catch(() => undefined);
+      const savedName = await browserStore.get(romStorageKey(kind, activeModel, "name")).catch(() => undefined);
       const name = savedName ? new TextDecoder().decode(savedName) : `${kind.toUpperCase()}（保存済み）`;
       $<HTMLSpanElement>(`${kind}-name`).textContent = name;
       if (kind === "cgrom") $<HTMLParagraphElement>("cgrom-hint").hidden = true;
@@ -559,89 +528,26 @@ async function restoreRoms(): Promise<string[]> {
   return restored;
 }
 
-/** 蓄積済みの状態またはデータを取り出し、処理済みとして整理する。 */
+/** 保存済みの全ROMをIndexedDBから削除する。 */
 async function clearPersistedRoms(): Promise<void> {
-  const keys = [romStorageKey("cgrom"), romStorageKey("cgrom", "name")];
+  const keys = [romStorageKey("cgrom", activeModel), romStorageKey("cgrom", activeModel, "name")];
   for (const profile of ["x68000", "xvi", "x68030"]) {
     for (const kind of ["ipl", "scsi"] as const) {
-      keys.push(romStorageKey(kind, "bytes", profile), romStorageKey(kind, "name", profile));
+      keys.push(romStorageKey(kind, profile), romStorageKey(kind, profile, "name"));
     }
   }
   await Promise.all(keys.map((key) => browserStore.delete(key)));
   message("保存IPL/SCSI ROMと共通CGROMをすべて消去しました（現在の実行中ROMは次の機種切替まで有効です）");
 }
 
-/** 指定値を内部状態へ反映し、依存する設定や派生値も更新する。 */
-function settingsBytes(): Uint8Array {
-  return new TextEncoder().encode(JSON.stringify({
-    model: model.value,
-    volume: $<HTMLInputElement>("volume").value,
-    crt: $<HTMLInputElement>("crt").checked,
-    scanline: $<HTMLInputElement>("scanline").value,
-    mask: $<HTMLInputElement>("mask").value,
-    curvature: $<HTMLInputElement>("curvature").value,
-    displaySize: $<HTMLSelectElement>("display-size").value,
-    gamepadIndex: $<HTMLSelectElement>("gamepad-index").value,
-    gamepadPort: $<HTMLSelectElement>("gamepad-port").value,
-    gamepadDeadzone: $<HTMLInputElement>("gamepad-deadzone").value,
-    gamepadButtons: $<HTMLInputElement>("gamepad-buttons").value,
-  }));
-}
-
-/** 現在の状態を外部で扱える形式へ変換して出力する。 */
+/** UI設定をIndexedDBへ直列保存する。 */
 function saveSettings(): Promise<void> {
-  return browserStore.putSerialized("settings", settingsBytes());
+  return saveUiSettings(browserStore, settingsElements);
 }
 
-/** 入力データを検証して読み込み、対応する実行状態へ反映する。 */
+/** 保存済みのUI設定とキーマップを復元する。 */
 async function restoreSettings(): Promise<void> {
-  const bytes = await browserStore.get("settings").catch(() => undefined);
-  if (bytes) {
-    try {
-      const settings = JSON.parse(new TextDecoder().decode(bytes)) as Partial<Record<string, unknown>>;
-      if (["x68000", "xvi", "x68030"].includes(String(settings.model))) model.value = String(settings.model);
-      restoreRange("volume", settings.volume);
-      if (typeof settings.crt === "boolean") $<HTMLInputElement>("crt").checked = settings.crt;
-      restoreRange("scanline", settings.scanline);
-      restoreRange("mask", settings.mask);
-      restoreRange("curvature", settings.curvature);
-      if (["native", "auto", "768x512"].includes(String(settings.displaySize))) {
-        $<HTMLSelectElement>("display-size").value = String(settings.displaySize);
-      }
-      if (["auto", "0", "1", "2", "3"].includes(String(settings.gamepadIndex))) {
-        $<HTMLSelectElement>("gamepad-index").value = String(settings.gamepadIndex);
-      }
-      if (["0", "1"].includes(String(settings.gamepadPort))) {
-        $<HTMLSelectElement>("gamepad-port").value = String(settings.gamepadPort);
-      }
-      restoreRange("gamepad-deadzone", settings.gamepadDeadzone);
-      if (typeof settings.gamepadButtons === "string") {
-        $<HTMLInputElement>("gamepad-buttons").value = settings.gamepadButtons;
-      }
-    } catch (error) {
-      console.warn("破損した保存設定を無視しました", error);
-    }
-  }
-  const savedMap = await browserStore.get("keymap").catch(() => undefined);
-  if (savedMap) {
-    try {
-      const candidate = JSON.parse(new TextDecoder().decode(savedMap)) as unknown;
-      const restored = decodeKeyMap(candidate);
-      keyMap = restored.keyMap;
-      if (restored.migrated) await browserStore.put("keymap", encodeKeyMap(keyMap));
-    } catch (error) {
-      console.warn("破損したキーマップを無視しました", error);
-    }
-  }
-  $<HTMLTextAreaElement>("keymap").value = JSON.stringify(keyMap, null, 2);
-}
-
-/** 入力データを検証して読み込み、対応する実行状態へ反映する。 */
-function restoreRange(id: string, value: unknown): void {
-  if (typeof value !== "string" || !Number.isFinite(Number(value))) return;
-  const input = $<HTMLInputElement>(id);
-  const numeric = Number(value);
-  if (numeric >= Number(input.min) && numeric <= Number(input.max)) input.value = value;
+  keyMap = await restoreUiSettings(browserStore, settingsElements);
 }
 
 /** ブラウザのkeydownをX68000スキャンコードへ変換して押下を通知する。 */
@@ -650,7 +556,6 @@ function keyDown(event: KeyboardEvent): void {
   const scancode = pressedKeys.press(event.code, keyMap);
   if (scancode === undefined) return;
   event.preventDefault();
-  // 実機キーボードのtypematic相当としてブラウザのrepeat makeも配送する。
   emulator.set_key(scancode, true);
 }
 
@@ -662,13 +567,13 @@ function keyUp(event: KeyboardEvent): void {
   if (emulatorReady && released.sendBreak) emulator.set_key(released.scancode, false);
 }
 
-/** 入力イベントを処理し、対応するエミュレータ状態と外部出力を更新する。 */
+/** 押下中の全キーボード入力を解放する。 */
 function releaseAllKeys(): void {
   const scancodes = pressedKeys.drain();
   if (emulatorReady) for (const scancode of scancodes) emulator.set_key(scancode, false);
 }
 
-/** 入力イベントを処理し、対応するエミュレータ状態と外部出力を更新する。 */
+/** フォーカス喪失・非表示時に一時入力をすべて解放する。 */
 function releaseTransientInputs(): void {
   releaseAllKeys();
   if (emulatorReady) {
@@ -678,12 +583,13 @@ function releaseTransientInputs(): void {
   releaseGamepad();
 }
 
-/** 関連コンポーネントを接続し、イベントやデータが伝達されるよう設定する。 */
+/** 全UIコントロールとイベントハンドラを接続する。 */
 function wireUi(): void {
   new ResizeObserver(fitCanvas).observe(screenViewport);
   window.addEventListener("gamepadconnected", refreshGamepadCount);
   window.addEventListener("gamepaddisconnected", refreshGamepadCount);
   refreshGamepadCount();
+
   model.addEventListener("change", () => {
     void saveSettings().catch(console.warn);
     void scheduleCreateEmulator().catch(showError);
@@ -722,6 +628,7 @@ function wireUi(): void {
     pauseButton.textContent = emulator.is_paused() ? "再開" : "一時停止";
   };
   $<HTMLButtonElement>("fullscreen").onclick = () => void canvas.requestFullscreen();
+
   document.querySelectorAll<HTMLButtonElement>("button[data-load]").forEach((button) => {
     button.onclick = () => {
       loadTarget = button.dataset.load as LoadTarget;
@@ -746,12 +653,14 @@ function wireUi(): void {
     if (file) void loadFile(file, loadTarget).catch(showError);
     picker.value = "";
   };
+
   for (const eventName of ["dragenter", "dragover"]) canvas.addEventListener(eventName, (event) => { event.preventDefault(); canvas.classList.add("drop"); });
   for (const eventName of ["dragleave", "drop"]) canvas.addEventListener(eventName, (event) => { event.preventDefault(); canvas.classList.remove("drop"); });
   canvas.addEventListener("drop", (event) => {
     const files = [...(event.dataTransfer?.files ?? [])];
     void files.reduce((promise, file) => promise.then(() => loadFile(file, inferTarget(file))), Promise.resolve()).catch(showError);
   });
+
   canvas.addEventListener("mousemove", (event) => {
     if (emulatorReady && document.pointerLockElement === canvas) {
       emulator.set_mouse_delta(event.movementX, event.movementY);
@@ -778,6 +687,7 @@ function wireUi(): void {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") releaseTransientInputs();
   });
+
   $<HTMLButtonElement>("audio").onclick = () => void startAudio().catch(showError);
   $<HTMLButtonElement>("midi").onclick = () => void enableMidi().catch(showError);
   volumeInput.oninput = () => {
@@ -799,20 +709,56 @@ function wireUi(): void {
     fitCanvas();
     void saveSettings().catch(console.warn);
   };
-  /** 指定値を内部状態へ反映し、依存する設定や派生値も更新する。 */
+
+  // --- 拡張機器 UI ---
+  const syncExpansions = () => {
+    if (emulatorReady) applyExpansionOptions();
+    void saveSettings().catch(console.warn);
+  };
+  neptuneEnabledInput.onchange = () => {
+    if (!neptuneEnabledInput.checked) neptuneBridge.disconnect();
+    syncExpansions();
+  };
+  neptuneGatewayInput.onchange = syncExpansions;
+  neptuneRelayInput.onchange = () => void saveSettings().catch(console.warn);
+  neptuneConnectButton.onclick = () => {
+    if (neptuneBridge.active) {
+      neptuneBridge.disconnect();
+      return;
+    }
+    if (!neptuneEnabledInput.checked) {
+      neptuneEnabledInput.checked = true;
+      if (emulatorReady) applyExpansionOptions();
+    }
+    neptuneBridge.connect(neptuneRelayInput.value, () => (emulatorReady ? emulator : undefined));
+    void saveSettings().catch(console.warn);
+  };
+  modemEnabledInput.onchange = () => {
+    if (!modemEnabledInput.checked) modemBridge.disconnect();
+    syncExpansions();
+  };
+  modemRelayInput.onchange = () => void saveSettings().catch(console.warn);
+  joystickKindSelect.onchange = syncExpansions;
+  $<HTMLButtonElement>("export-printer").onclick = () => {
+    if (!emulatorReady) return;
+    const bytes = emulator.drain_printer();
+    if (!bytes.length) {
+      message("プリンタ出力バッファは空です");
+      return;
+    }
+    download("x68k-printer.prn", bytes);
+    lastPrinterBytes = 0;
+    printerBytesSpan.textContent = "0 B";
+    message(`プリンタ出力を書き出しました (${bytes.length} B)`);
+  };
+
   const updateGamepadSettings = () => {
     releaseGamepad();
     void saveSettings().catch(console.warn);
   };
-  for (const select of [gamepadIndexSelect, gamepadPortSelect]) {
-    select.onchange = updateGamepadSettings;
-  }
-  for (const input of [gamepadDeadzoneInput, gamepadButtonsInput]) {
-    input.oninput = () => {
-      releaseGamepad();
-      void saveSettings().catch(console.warn);
-    };
-  }
+  for (const select of [gamepadIndexSelect, gamepadPortSelect]) select.onchange = updateGamepadSettings;
+  for (const input of [gamepadDeadzoneInput, gamepadButtonsInput]) input.oninput = updateGamepadSettings;
+
   $<HTMLButtonElement>("clear-roms").onclick = () => void clearPersistedRoms().catch(showError);
   $<HTMLButtonElement>("apply-keymap").onclick = () => {
     try {
@@ -831,7 +777,7 @@ function wireUi(): void {
       .then(() => message("X68000既定キーマップへ戻しました"))
       .catch(showError);
   };
-  /** UIで選択中の保存状態スロット番号を返す。 */
+
   const stateSlot = () => stateSlotSelect.value;
   $<HTMLButtonElement>("save-state").onclick = () => {
     if (!emulatorReady) return;
@@ -861,13 +807,7 @@ function wireUi(): void {
   };
 }
 
-/** 現在の状態や結果を利用者向けの診断情報として提示する。 */
-function showError(error: unknown): void {
-  console.error(error);
-  message(String(error), true);
-}
-
-/** ブラウザの描画時刻に合わせてエミュレーション・映像・音声・入力を更新する。 */
+/** ブラウザの描画時刻に合わせてエミュレーション・映像・音声・入力・拡張I/Oを更新する。 */
 function animate(timestamp: number): void {
   if (!emulatorReady || assetLoadInProgress || document.hidden) {
     requestAnimationFrame(animate);
@@ -904,13 +844,32 @@ function animate(timestamp: number): void {
         try {
           midiOutput.send(messageBytes);
         } catch (error) {
-          // デバイス切断や権限変更でもエミュレーション自体は継続する。
           console.warn("MIDI output failed", error);
         }
       }
     }
   }
+  if (neptuneEnabledInput.checked) {
+    neptuneBridge.pump(emulator);
+  }
+  if (modemEnabledInput.checked) {
+    modemBridge.pump(emulator);
+  }
   uiFrames += 1;
+  if (uiFrames % 30 === 0) {
+    if (neptuneEnabledInput.checked) {
+      const label = `${emulator.neptune_tx_packets()}/${emulator.neptune_rx_packets()}`;
+      if (label !== lastPacketLabel) {
+        lastPacketLabel = label;
+        neptunePacketsSpan.textContent = label;
+      }
+    }
+    const prnLen = emulator.printer_buffered_len();
+    if (prnLen !== lastPrinterBytes) {
+      lastPrinterBytes = prnLen;
+      printerBytesSpan.textContent = `${prnLen} B`;
+    }
+  }
   if (uiFrames % 300 === 0) {
     const sramRev = emulator.sram_revision();
     if (sramRev !== lastSavedSramRevision) {

@@ -446,6 +446,62 @@
 					</details>
 				</fieldset>
 				<fieldset>
+					<legend>拡張機器（ネット・周辺）</legend>
+					<label class="row"
+						><span>Neptune-X LAN (NE2000)</span
+						><input id="neptune-enabled" type="checkbox"
+					/></label>
+					<label class="row"
+						><span>仮想GW (ARP/Ping/DHCP)</span
+						><input id="neptune-gateway" type="checkbox" checked
+					/></label>
+					<div class="row">
+						<label for="neptune-relay">WSリレー</label
+						><input
+							id="neptune-relay"
+							type="url"
+							placeholder="wss://relay.example/eth"
+							style="width: 170px"
+						/>
+					</div>
+					<div class="toolbar">
+						<button id="neptune-connect">LAN接続</button>
+						<span class="media-name" id="neptune-status">未接続</span>
+					</div>
+					<p class="media-name">
+						MAC: <span id="neptune-mac">--</span> · TX/RX:
+						<span id="neptune-packets">0/0</span>
+					</p>
+					<label class="row"
+						><span>RS-232C 仮想ATモデム</span
+						><input id="modem-enabled" type="checkbox"
+					/></label>
+					<div class="row">
+						<label for="modem-relay">モデムGW</label
+						><input
+							id="modem-relay"
+							type="url"
+							placeholder="wss://bbs.example/ws"
+							style="width: 170px"
+						/>
+					</div>
+					<p class="media-name">
+						モデム: <span id="modem-status">待機中</span>
+					</p>
+					<div class="row">
+						<label for="joystick-kind">ジョイスティック1</label
+						><select id="joystick-kind">
+							<option value="standard">標準2ボタン</option>
+							<option value="6button">6ボタン (MD6B)</option>
+							<option value="cyberstick">CZ-8NJ2 サイバースティック</option>
+						</select>
+					</div>
+					<div class="toolbar">
+						<button id="export-printer">プリンタ書出</button>
+						<span class="media-name" id="printer-bytes">0 B</span>
+					</div>
+				</fieldset>
+				<fieldset>
 					<legend>保存・診断</legend>
 					<div class="row">
 						<label for="state-slot">状態スロット</label

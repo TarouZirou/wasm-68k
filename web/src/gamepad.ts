@@ -43,7 +43,7 @@ export class GamepadController {
         this.buttons[emulatedButton] = pressed;
       }
     });
-    pad.axes.slice(0, 2).forEach((axis, index) => {
+    pad.axes.slice(0, 4).forEach((axis, index) => {
       const normalized = normalizeAxis(axis, deadzone);
       if (Math.abs((this.axes[index] ?? 0) - normalized) > 0.02) {
         sink.set_joystick_axis(this.port, index, Math.round(normalized * 32767));
@@ -69,10 +69,10 @@ export class GamepadController {
   }
 }
 
-/** 入力を解析し、後続処理で利用できる正規化済みの結果を返す。 */
+/** 入力を解析し、後続処理で利用できる正規化済みの結果を返す（4〜8ボタン対応）。 */
 export function parseGamepadButtons(value: string): number[] {
   const parsed = value.split(",").map((item) => Number(item.trim()));
-  return parsed.length === 4 && parsed.every((item) => Number.isInteger(item) && item >= 0)
+  return parsed.length >= 4 && parsed.length <= 8 && parsed.every((item) => Number.isInteger(item) && item >= 0)
     ? parsed
     : [0, 1, 2, 3];
 }

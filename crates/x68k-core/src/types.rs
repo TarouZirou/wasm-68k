@@ -79,6 +79,18 @@ pub enum MediaFormat {
     Hdf,
 }
 
+/// X68000ジョイスティックポートへ接続するコントローラ種別。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JoystickKind {
+    /// 標準2ボタンデジタルジョイスティック。
+    #[default]
+    Standard2Button,
+    /// 6ボタンパッド（MD6B / CPSF-MD 互換）。
+    MegaDrive6Button,
+    /// SHARP CZ-8NJ2 サイバースティック（アナログモード）。
+    CyberStickAnalog,
+}
+
 /// ホストから投入する入力イベント。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum InputEvent {

@@ -1,6 +1,6 @@
 # X68S save-state format
 
-Version 9 is a self-contained snapshot of mutable emulator state, but it is
+Version 11 is a self-contained snapshot of mutable emulator state, but it is
 deliberately not a software archive. IPL, CGROM, SCSI ROM and original floppy/
 hard-disk bytes are never serialized into the payload.
 

@@ -13,11 +13,12 @@ mod scheduler;
 mod state;
 mod types;
 
+pub use devices::modem::ModemEvent;
 pub use error::MachineError;
 pub use machine::Machine;
 pub use types::{
-    DriveId, FrameResult, InputEvent, MachineConfig, MachineModel, MediaFormat, RomKind,
-    VideoOptions,
+    DriveId, FrameResult, InputEvent, JoystickKind, MachineConfig, MachineModel, MediaFormat,
+    RomKind, VideoOptions,
 };
 
 /// X68000 の最大画面サイズ (ピクセル)。
