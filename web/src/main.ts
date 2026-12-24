@@ -701,7 +701,10 @@ function wireUi(): void {
   window.addEventListener("keyup", keyUp);
   window.addEventListener("blur", releaseTransientInputs);
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "hidden") releaseTransientInputs();
+    if (document.visibilityState === "hidden") {
+      releaseTransientInputs();
+      resetAudioBuffer();
+    }
   });
 
   $<HTMLButtonElement>("audio").onclick = () => void startAudio().catch(showError);
@@ -834,6 +837,11 @@ function animate(timestamp: number): void {
     requestAnimationFrame(animate);
     return;
   }
+  // 音声は他のDOM更新や拡張I/Oより先にAudioWorkletへ渡し、発音遅延を最小化する。
+  if (audioEnabled && audioNode) {
+    const samples = emulator.drain_audio();
+    if (samples.length) audioNode.port.postMessage(samples, [samples.buffer]);
+  }
   const frameNumber = emulator.frame_number();
   canvas.dataset.machineFrame = String(frameNumber);
   const screenWidth = emulator.screen_width();
@@ -849,10 +857,6 @@ function animate(timestamp: number): void {
     pauseButton.textContent = "再開";
   }
   if (connectedGamepadCount > 0) pollGamepad();
-  if (audioEnabled && audioNode) {
-    const samples = emulator.drain_audio();
-    if (samples.length) audioNode.port.postMessage(samples, [samples.buffer]);
-  }
   if (midiOutput) {
     const midi = emulator.drain_midi();
     if (midi.length) {

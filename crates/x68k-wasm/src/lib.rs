@@ -65,6 +65,9 @@ impl WebX68k {
     /// 時刻差に対応するエミュレーションを進め、完成フレームをGPUへ転送する。
     pub fn frame(&mut self, timestamp: f64) -> bool {
         const FRAME_MS: f64 = 1000.0 / 60.0;
+        // 60Hz VSync の微小な前倒しジッタ（例: 16.3ms）で 1 フレーム飛ばしてしまい
+        // AudioWorklet がアンダーラン（プツ音）するのを防ぐ許容幅。
+        const JITTER_TOLERANCE_MS: f64 = 1.5;
         let mut advanced = false;
         match self.last_frame_timestamp.replace(timestamp) {
             None => {
@@ -74,21 +77,26 @@ impl WebX68k {
                 advanced = self.machine.frame_count() != before;
             }
             Some(previous) => {
-                // 高リフレッシュレート画面でも実機時間は60Hzで進める。1回の
-                // requestAnimationFrameで複数frameを追い掛けると、負荷の高い
-                // 25MHz/診断実行でUI threadを占有し続けるため、遅延分は捨てる。
+                // 高リフレッシュレート画面でも実機時間は60Hzで進める。
+                // 1フレーム分の取りこぼし（GCや一時負荷で33ms空いた場合）は最大2フレームまで
+                // 追従して音声の途切れ（プツプツ音）を防ぎつつ、長時間の遅延は捨てる。
                 let elapsed = if timestamp.is_finite() && previous.is_finite() {
-                    (timestamp - previous).clamp(0.0, 250.0)
+                    (timestamp - previous).clamp(0.0, 100.0)
                 } else {
                     FRAME_MS
                 };
-                self.frame_accumulator_ms += elapsed;
-                if self.frame_accumulator_ms + f64::EPSILON >= FRAME_MS {
+                self.frame_accumulator_ms = (self.frame_accumulator_ms + elapsed).min(FRAME_MS * 2.5);
+                let mut steps = 0u8;
+                while steps < 2 && self.frame_accumulator_ms + JITTER_TOLERANCE_MS >= FRAME_MS {
                     let before = self.machine.frame_count();
                     self.machine.run_frame();
-                    advanced = self.machine.frame_count() != before;
-                    self.frame_accumulator_ms =
-                        (self.frame_accumulator_ms - FRAME_MS).min(FRAME_MS);
+                    advanced |= self.machine.frame_count() != before;
+                    self.frame_accumulator_ms -= FRAME_MS;
+                    steps += 1;
+                    if self.machine.is_paused() {
+                        self.frame_accumulator_ms = 0.0;
+                        break;
+                    }
                 }
             }
         }
