@@ -164,6 +164,10 @@ fn render_line_parts(
     let text_priority = devices.video.layer_priority(1);
     let sprite_priority = devices.video.layer_priority(2);
     let backdrop = devices.video.backdrop_colour();
+    let contrast = devices.system.contrast();
+    let crtc_h_start = devices.crtc.h_start();
+    let crtc_v_start = devices.crtc.v_start();
+    let crtc_mode_low = devices.crtc.mode_low();
 
     if !special_priority_enabled && !half_transparency_enabled {
         // 特殊合成が無効な通常ケースでは、優先順位の低い層（背面）から高い層（前面）へ
@@ -196,7 +200,16 @@ fn render_line_parts(
                 1 => {
                     let mut sprite_line = [0u32; MAX_SCREEN_WIDTH as usize];
                     let active_sprite = &mut sprite_line[..width as usize];
-                    sprite_ram.render_scanline(&devices.video, width, y, active_sprite);
+                    sprite_ram.render_scanline_aligned(
+                        &devices.video,
+                        crtc_h_start,
+                        crtc_v_start,
+                        crtc_mode_low,
+                        true,
+                        width,
+                        y,
+                        active_sprite,
+                    );
                     for (dst, &px) in line.iter_mut().zip(active_sprite.iter()) {
                         if px & 0x1_0000 != 0 {
                             *dst = px as u16;
@@ -209,13 +222,22 @@ fn render_line_parts(
                 }
             }
         }
+        if contrast < 15 {
+            for px in line.iter_mut() {
+                *px = color::apply_contrast(*px, contrast);
+            }
+        }
         return;
     }
 
     let mut sprite_line = [0u32; MAX_SCREEN_WIDTH as usize];
     if sprites_enabled {
-        sprite_ram.render_scanline(
+        sprite_ram.render_scanline_aligned(
             &devices.video,
+            crtc_h_start,
+            crtc_v_start,
+            crtc_mode_low,
+            true,
             width,
             y,
             &mut sprite_line[..width as usize],
@@ -291,7 +313,7 @@ fn render_line_parts(
         if let Some(value) = text {
             add_layer((text_priority, 2, value, false, false));
         }
-        line[pixel] = match (front, behind) {
+        let px = match (front, behind) {
             (Some(front), Some(behind)) if half_transparency_enabled && front.3 && front.4 => {
                 color::blend_half(front.2, behind.2)
             }
@@ -300,6 +322,11 @@ fn render_line_parts(
             }
             (Some(front), _) => front.2,
             (None, _) => backdrop,
+        };
+        line[pixel] = if contrast < 15 {
+            color::apply_contrast(px, contrast)
+        } else {
+            px
         };
     }
 }

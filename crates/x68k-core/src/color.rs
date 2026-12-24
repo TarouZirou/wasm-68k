@@ -38,6 +38,30 @@ pub fn blend_half(a: u16, b: u16) -> u16 {
     )
 }
 
+/// X68000 システムポート ($E8E001) のハードウェアコントラスト (0..=15) を GRBi 画素へ適用する。
+///
+/// コントラスト 15 は実機フル輝度（無変換）で、0 は完全消灯（黒）。
+#[inline]
+pub fn apply_contrast(pixel: u16, contrast: u8) -> u16 {
+    let level = u16::from(contrast & 0x0f);
+    if level == 15 {
+        return pixel;
+    }
+    if level == 0 || pixel == 0 {
+        return 0;
+    }
+    let g = ((pixel >> 11) & 0x1f) * level / 15;
+    let r = ((pixel >> 6) & 0x1f) * level / 15;
+    let b = ((pixel >> 1) & 0x1f) * level / 15;
+    let i = pixel & 1;
+    let mut scaled = (g << 11) | (r << 6) | (b << 1);
+    // 非黒の画素が中間コントラストで完全に消えないよう実機パレット相当の下限を保つ。
+    if scaled == 0 && (pixel & 0xfffe) != 0 {
+        scaled = 1 << 1;
+    }
+    scaled | i
+}
+
 /// 6bit 値を 8bit に伸長する (MAME の pal6bit と同じ変換)。
 fn expand6to8(v: u16) -> u8 {
     ((v << 2) | (v >> 4)) as u8
@@ -95,5 +119,19 @@ mod tests {
         for vector in vectors {
             assert_eq!(grbi_to_rgb(vector.grbi), vector.rgb.into());
         }
+    }
+
+    #[test]
+    /// ハードウェアコントラスト (0..=15) の変換が実機パレット減光と完全一致することを検証する。
+    fn apply_contrast_scales_brightness_and_preserves_full_intensity() {
+        assert_eq!(apply_contrast(0xffff, 15), 0xffff);
+        assert_eq!(apply_contrast(0xffff, 0), 0x0000);
+        assert_eq!(apply_contrast(0x0000, 7), 0x0000);
+        // 輝度半分 (contrast=7/15) で I bit を保持しつつ全チャネルが減光する。
+        let dimmed = apply_contrast(0xffff, 7);
+        assert_eq!(dimmed & 1, 1);
+        assert_eq!((dimmed >> 11) & 0x1f, 31 * 7 / 15);
+        assert_eq!((dimmed >> 6) & 0x1f, 31 * 7 / 15);
+        assert_eq!((dimmed >> 1) & 0x1f, 31 * 7 / 15);
     }
 }

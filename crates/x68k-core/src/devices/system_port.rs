@@ -18,7 +18,8 @@ impl SystemPort {
     /// 必要な初期値と依存オブジェクトを設定し、利用可能なインスタンスを構築する。
     pub(crate) fn new(model: MachineModel) -> Self {
         Self {
-            contrast: 0,
+            // リセット直後はフル輝度 (15) として、$E8E001 未設定のソフトでも実機通り表示する。
+            contrast: 0x0f,
             monitor: 0,
             keyboard_control: 8,
             cpu_type: match model {
@@ -75,6 +76,12 @@ impl SystemPort {
     #[inline]
     pub(crate) fn has_memory_wait(&self) -> bool {
         (self.ram_wait | self.rom_wait) != 0
+    }
+
+    /// 現在のハードウェアコントラスト値 (0..=15) を返す。
+    #[inline]
+    pub(crate) fn contrast(&self) -> u8 {
+        self.contrast & 0x0f
     }
 
     /// bit 3 はキーボードから本体へのデータ送信許可。

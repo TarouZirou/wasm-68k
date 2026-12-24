@@ -113,33 +113,98 @@ impl Dma {
         let index = ((offset >> 6) & 3) as usize;
         let channel = &mut self.channels[index];
         match offset & 0x3f {
-            0x00 => channel.csr &= !value | 0x09,
+            0x00 => {
+                channel.csr &= !value | 0x09;
+                if channel.csr & 0xd0 == 0 {
+                    self.interrupt_channels &= !(1 << index);
+                }
+            }
             0x01 => channel.cer &= !value,
             0x04 => channel.dcr = value,
             0x05 => channel.ocr = value,
             0x06 => channel.scr = value,
             0x07 => {
+                let old_ccr = channel.ccr;
+                // HD63450: STR(bit 7) はソフトウェア書き込みでクリア不可、SAB(bit 4) はラッチされない。
+                channel.ccr = (value & 0xef) | (old_ccr & 0x80);
                 if value & 0x10 != 0 && channel.ccr & 0x80 != 0 {
+                    // Software Abort: 更新後の CCR.INT(bit 3) に従って割り込み要求を判定する。
+                    // INT=0 の abort（例: ADPCMドライバの move.b #$10,CCR）は割り込みを上げない。
                     channel.cer = 0x11;
                     channel.csr = (channel.csr | 0x10) & !0x08;
                     channel.ccr &= !0x80;
                     self.raise(index);
-                } else if value & 0x80 != 0 {
-                    if channel.mtc == 0
+                    return;
+                }
+                if value & 0x20 != 0 {
+                    // Halt
+                    return;
+                }
+                if value & 0x80 != 0 {
+                    if old_ccr & 0x20 != 0 {
+                        // Halt 解除
+                        channel.csr |= 0x08;
+                    } else if channel.csr & 0xf8 != 0 {
+                        // タイミングエラー（未クリアのCSR状態のまま開始）
+                        channel.cer = 0x02;
+                        channel.csr = (channel.csr | 0x10) & !0x08;
+                        channel.ccr &= !0x80;
+                        self.raise(index);
+                        return;
+                    } else if channel.mtc == 0
                         && (channel.ocr & 8 == 0
                             || channel.ocr & 4 == 0 && channel.btc == 0
                             || channel.bar == 0)
                     {
                         channel.cer = 0x0d;
-                        channel.csr |= 0x10;
+                        channel.csr = (channel.csr | 0x10) & !0x08;
+                        channel.ccr &= !0x80;
                         self.raise(index);
+                        return;
                     } else {
                         channel.chain_started = false;
-                        channel.ccr = (value & !0x10) | 0x80;
+                        channel.cer = 0x00;
+                        channel.ccr |= 0x80;
                         channel.csr |= 0x08;
                     }
-                } else {
-                    channel.ccr = (value & !0x10) | (channel.ccr & 0x80);
+                }
+                if value & 0x40 != 0 && self.channels[index].mtc == 0 {
+                    let ch = &mut self.channels[index];
+                    if ch.ccr & 0x80 != 0 {
+                        if old_ccr & 0x40 != 0 {
+                            ch.cer = 0x02;
+                            ch.csr = (ch.csr | 0x10) & !0x08;
+                            ch.ccr &= !0x80;
+                            self.raise(index);
+                        } else if ch.ocr & 8 != 0 {
+                            ch.cer = 0x01;
+                            ch.csr = (ch.csr | 0x10) & !0x08;
+                            ch.ccr &= !0x80;
+                            self.raise(index);
+                        } else {
+                            ch.mar = ch.bar;
+                            ch.mtc = ch.btc;
+                            ch.csr |= 0x08;
+                            ch.bar = 0;
+                            ch.btc = 0;
+                            if ch.mar == 0 {
+                                ch.csr |= 0x40;
+                                self.raise(index);
+                            } else if ch.mtc == 0 {
+                                ch.cer = 0x0d;
+                                ch.csr = (ch.csr | 0x10) & !0x08;
+                                ch.ccr &= !0x80;
+                                self.raise(index);
+                            } else {
+                                ch.ccr &= !0x40;
+                            }
+                        }
+                    } else {
+                        ch.cer = 0x02;
+                        ch.csr = (ch.csr | 0x10) & !0x08;
+                        ch.ccr &= !0x80;
+                        self.raise(index);
+                    }
                 }
             }
             0x0a => channel.mtc = (channel.mtc & 0x00ff) | (u16::from(value) << 8),
@@ -183,6 +248,14 @@ impl Dma {
             .any(|state| state.csr & 0x08 != 0 && state.ccr & 0x20 == 0 && state.mtc != 0)
     }
 
+    /// 指定チャネルが転送実行中かを返す。
+    #[inline]
+    pub(crate) fn channel_active(&self, channel: usize) -> bool {
+        self.channels
+            .get(channel)
+            .is_some_and(|state| state.csr & 0x08 != 0 && state.ccr & 0x20 == 0 && state.mtc != 0)
+    }
+
     /// DMA転送後のアドレス・残量・終了条件を更新する。
     pub(crate) fn next_transfer(&self, channel: usize) -> Option<Transfer> {
         let state = self.channels.get(channel)?;
@@ -223,14 +296,14 @@ impl Dma {
             TransferWidth::Long => 4,
         };
         if channel.scr & 4 != 0 {
-            channel.mar = channel.mar.wrapping_add(step);
+            channel.mar = channel.mar.wrapping_add(step) & self.address_mask;
         } else if channel.scr & 8 != 0 {
-            channel.mar = channel.mar.wrapping_sub(step);
+            channel.mar = channel.mar.wrapping_sub(step) & self.address_mask;
         }
         if channel.scr & 1 != 0 {
-            channel.dar = channel.dar.wrapping_add(step);
+            channel.dar = channel.dar.wrapping_add(step) & self.address_mask;
         } else if channel.scr & 2 != 0 {
-            channel.dar = channel.dar.wrapping_sub(step);
+            channel.dar = channel.dar.wrapping_sub(step) & self.address_mask;
         }
         channel.mtc -= 1;
         if channel.mtc == 0 {
@@ -245,9 +318,31 @@ impl Dma {
                         return false;
                     }
                 }
+            } else if channel.ccr & 0x40 != 0 {
+                // HD63450 Continue Mode: ブロック終了(BTC)割り込みを上げ、BAR/BTCから次ブロックを継続。
+                channel.csr |= 0x40;
+                self.raise(transfer.channel);
+                let ch = &mut self.channels[transfer.channel];
+                if ch.bar != 0 {
+                    ch.mar = ch.bar;
+                    ch.mtc = ch.btc;
+                    ch.csr |= 0x08;
+                    ch.bar = 0;
+                    ch.btc = 0;
+                    if ch.mtc == 0 {
+                        ch.cer = 0x0d;
+                        ch.csr = (ch.csr | 0x10) & !0x08;
+                        ch.ccr &= !0x80;
+                        self.raise(transfer.channel);
+                        return false;
+                    }
+                    ch.ccr &= !0x40;
+                    return false;
+                }
             }
-            channel.csr = (channel.csr | 0x80) & !0x08;
-            channel.ccr &= !0x80;
+            let ch = &mut self.channels[transfer.channel];
+            ch.csr = (ch.csr | 0x80) & !0x08;
+            ch.ccr &= !0x80;
             self.raise(transfer.channel);
             return true;
         }
@@ -374,5 +469,58 @@ mod tests {
         legacy.write(0x0c, 0x12);
         legacy.write(0x0d, 0x34);
         assert_eq!(legacy.channels[0].mar, 0x0034_0000);
+    }
+
+    #[test]
+    /// INT=0 のソフトウェアアボートが不要なエラー割り込みを起こさず、再起動で CER がクリアされることを検証する。
+    fn software_abort_with_int_cleared_does_not_raise_irq_and_restart_clears_cer() {
+        let mut dma = Dma::default();
+        let ch3 = 3 * 0x40;
+        dma.write(ch3 + 0x0b, 16);
+        dma.write(ch3 + 0x0f, 0x20);
+        dma.write(ch3 + 0x07, 0x88); // STR | INT
+        assert!(dma.channel_active(3));
+
+        // ADPCMドライバの常套手順: INT=0 のまま SAB=1 でアボートし、CSRをクリアして再起動する。
+        dma.write(ch3 + 0x07, 0x10);
+        assert!(!dma.interrupt_pending());
+        assert_eq!(dma.read(ch3 + 0x01), 0x11);
+        assert!(!dma.channel_active(3));
+
+        dma.write(ch3, 0xff);
+        dma.write(ch3 + 0x0b, 8);
+        dma.write(ch3 + 0x07, 0x88);
+        assert_eq!(dma.read(ch3 + 0x01), 0x00);
+        assert!(dma.channel_active(3));
+    }
+
+    #[test]
+    /// HD63450 Continue Mode (CCR.CNT=0x40) が MTC=0 到達時に BAR/BTC を自動リロードして継続することを検証する。
+    fn continue_mode_reloads_bar_and_btc_with_btc_interrupt() {
+        let mut dma = Dma::default();
+        let ch3 = 3 * 0x40;
+        dma.write(ch3 + 0x06, 0x04); // MAR++
+        dma.write(ch3 + 0x0b, 1); // MTC = 1
+        dma.write(ch3 + 0x0f, 0x10); // MAR = 0x10
+        dma.write(ch3 + 0x1b, 2); // BTC = 2
+        dma.write(ch3 + 0x1f, 0x80); // BAR = 0x80
+        dma.write(ch3 + 0x25, 0x6a); // NIV
+        dma.write(ch3 + 0x07, 0xc8); // STR | CNT | INT
+
+        let first = dma.next_transfer(3).unwrap();
+        assert_eq!(first.source, 0x10);
+        assert!(!dma.complete(first, true));
+        // BTC(0x40) と ACT(0x08) が立ち、MAR=0x80 / MTC=2 にリロードされる。
+        assert_eq!(dma.read(ch3) & 0x48, 0x48);
+        assert_eq!(dma.acknowledge(), Some(0x6a));
+        assert!(dma.channel_active(3));
+
+        let second = dma.next_transfer(3).unwrap();
+        assert_eq!(second.source, 0x80);
+        assert!(!dma.complete(second, true));
+        let third = dma.next_transfer(3).unwrap();
+        assert_eq!(third.source, 0x81);
+        assert!(dma.complete(third, true));
+        assert_eq!(dma.read(ch3) & 0x88, 0x80);
     }
 }

@@ -397,8 +397,12 @@ impl Bus {
                 true
             }
             SYSTEM_BASE..=0xe8_ffff => {
-                if let Some(enabled) = self.devices.system.write(address - SYSTEM_BASE, value) {
+                let offset = address - SYSTEM_BASE;
+                if let Some(enabled) = self.devices.system.write(offset, value) {
                     self.sram_write_enabled = enabled;
+                }
+                if offset & 0x0f == 1 {
+                    self.mark_video_dirty();
                 }
                 true
             }

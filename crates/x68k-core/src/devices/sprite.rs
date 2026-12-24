@@ -4,6 +4,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::MAX_SCREEN_WIDTH;
+
 use super::video::Video;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,45 +89,124 @@ impl SpriteBg {
     }
 
     /// スプライト/BG制御レジスタが表示許可になっているかを返す。
+    ///
+    /// $EB0808 bit 1 が表示許可、$EB0811 bit 1 (768ドット高解像度モード) が立っている間は
+    /// 実機 Cynthia ハードウェア仕様どおりスプライト/BG表示を無効化する。
     #[inline]
     pub(crate) fn display_enabled(&self) -> bool {
-        self.bytes[0x808] & 2 != 0
+        self.bytes[0x808] & 2 != 0 && self.bytes[0x811] & 2 == 0
     }
 
     /// 現在のsprite RAMを用いて1走査線だけを合成する。XSP等がraster IRQで
     /// sprite番号を再利用するため、実フレームの最終状態から全行を描いてはならない。
+    #[cfg(test)]
     pub(crate) fn render_scanline(&self, video: &Video, width: u32, y: u32, line: &mut [u32]) {
+        self.render_scanline_aligned(video, 0, 0, 0, false, width, y, line);
+    }
+
+    /// CRTC の表示開始位置・解像度設定と同期した位置補正 (BG_HAdjust / BG_VLINE) と
+    /// Cynthia のスプライト番号優先 (BG_PriBuf) を適用して 1 走査線を合成する。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_scanline_aligned(
+        &self,
+        video: &Video,
+        crtc_h_start: u16,
+        crtc_v_start: u16,
+        crtc_mode_low: u8,
+        use_crtc_align: bool,
+        width: u32,
+        y: u32,
+        line: &mut [u32],
+    ) {
         line.fill(0);
         if self.bytes.len() < 0x1_0000 || !self.display_enabled() {
             return;
         }
-        let (selected, selected_count, pri_mask) = self.selected_sprites(y);
+        let (h_adjust, effective_y) = if use_crtc_align {
+            let h_disp = self.bytes[0x80d];
+            let v_disp = self.bytes[0x80f];
+            let bg_res = self.bytes[0x811];
+            let h_adj = if h_disp != 0 {
+                (i32::from(h_disp) - (i32::from(crtc_h_start) + 4)) * 8
+            } else {
+                0
+            };
+            let eff_y = if v_disp != 0 {
+                let s1 = (if bg_res & 4 != 0 { 2i32 } else { 1 })
+                    - (if bg_res & 16 != 0 { 1 } else { 0 });
+                let s2 = (if crtc_mode_low & 4 != 0 { 2i32 } else { 1 })
+                    - (if crtc_mode_low & 16 != 0 { 1 } else { 0 });
+                let mut vline_bg = ((y as i32) << s1) >> s2;
+                if bg_res & 16 == 0 {
+                    vline_bg -= (i32::from(v_disp) >> s1) - (i32::from(crtc_v_start) >> s2);
+                }
+                let bg_vline = (i32::from(v_disp) - i32::from(crtc_v_start))
+                    / if bg_res & 4 != 0 { 1 } else { 2 };
+                vline_bg - bg_vline
+            } else {
+                y as i32
+            };
+            (h_adj, eff_y)
+        } else {
+            (0, y as i32)
+        };
+
+        let (selected, selected_count, pri_mask) = self.selected_sprites(effective_y);
         let selected = &selected[..selected_count];
         let bg_ctrl = self.bytes[0x809];
+        // 実機 Cynthia はスプライト番号の小さい方が優先順位(1..3)を越えて常に前面になる。
+        let mut pri_buf = [u8::MAX; MAX_SCREEN_WIDTH as usize];
+        let pri_slice = &mut pri_buf[..line.len().min(MAX_SCREEN_WIDTH as usize)];
         if pri_mask & (1 << 1) != 0 {
-            self.draw_sprites_scanline(video, width, y, 1, selected, line);
+            self.draw_sprites_scanline(
+                video,
+                width,
+                effective_y,
+                h_adjust,
+                1,
+                selected,
+                line,
+                pri_slice,
+            );
         }
         if bg_ctrl & 8 != 0 {
-            self.draw_bg_scanline(video, width, y, 1, line);
+            self.draw_bg_scanline(video, width, effective_y, h_adjust, 1, line);
         }
         if pri_mask & (1 << 2) != 0 {
-            self.draw_sprites_scanline(video, width, y, 2, selected, line);
+            self.draw_sprites_scanline(
+                video,
+                width,
+                effective_y,
+                h_adjust,
+                2,
+                selected,
+                line,
+                pri_slice,
+            );
         }
         if bg_ctrl & 1 != 0 {
-            self.draw_bg_scanline(video, width, y, 0, line);
+            self.draw_bg_scanline(video, width, effective_y, h_adjust, 0, line);
         }
         if pri_mask & (1 << 3) != 0 {
-            self.draw_sprites_scanline(video, width, y, 3, selected, line);
+            self.draw_sprites_scanline(
+                video,
+                width,
+                effective_y,
+                h_adjust,
+                3,
+                selected,
+                line,
+                pri_slice,
+            );
         }
     }
 
     /// Cynthiaが1走査線で選択できるのはsprite番号の小さい方から32枚。
     /// priorityはBGとの前後関係であり、この選択順やsprite間の前後関係を変えない。
-    fn selected_sprites(&self, y: u32) -> ([u8; 32], usize, u8) {
+    fn selected_sprites(&self, yi: i32) -> ([u8; 32], usize, u8) {
         let mut selected = [0u8; 32];
         let mut count = 0;
         let mut pri_mask = 0u8;
-        let yi = y as i32;
         for number in 0..128 {
             let base = number * 8;
             let pri = self.bytes[base + 7] & 3;
@@ -148,24 +229,28 @@ impl SpriteBg {
     }
 
     /// 現在の映像状態を出力先へ描画し、表示に必要な変換を適用する。
+    #[allow(clippy::too_many_arguments)]
     fn draw_sprites_scanline(
         &self,
         video: &Video,
         width: u32,
-        y: u32,
+        yi: i32,
+        h_adjust: i32,
         priority: u8,
         selected: &[u8],
         line: &mut [u32],
+        pri_buf: &mut [u8],
     ) {
         let width_i32 = width as i32;
-        // 大きいsprite番号から描き、同一priorityでは小さい番号を前面にする。
+        // 大きいsprite番号から描き、全priorityを通じて小さいsprite番号を前面に保つ。
         for &number in selected.iter().rev() {
             let base = usize::from(number) * 8;
             if self.bytes[base + 7] & 3 != priority {
                 continue;
             }
-            let px =
-                (u16::from_be_bytes([self.bytes[base], self.bytes[base + 1]]) & 0x03ff) as i32 - 16;
+            let raw_x =
+                (u16::from_be_bytes([self.bytes[base], self.bytes[base + 1]]) & 0x03ff) as i32;
+            let px = ((raw_x + h_adjust) & 0x03ff) - 16;
             if px >= width_i32 || px + 16 <= 0 {
                 continue;
             }
@@ -176,7 +261,7 @@ impl SpriteBg {
             let pattern = usize::from(control & 0x00ff);
             let palette_high = ((control >> 4) as u8) & 0xf0;
             let flip_x = control & 0x4000 != 0;
-            let local_y = y as i32 - py;
+            let local_y = yi - py;
             let sy = if control & 0x8000 != 0 {
                 15 - local_y
             } else {
@@ -195,15 +280,24 @@ impl SpriteBg {
                 } else {
                     packed & 0x0f
                 };
-                if nibble != 0 {
+                if nibble != 0 && number <= pri_buf[screen_x] {
                     line[screen_x] = 0x1_0000 | u32::from(video.text_colour(palette_high | nibble));
+                    pri_buf[screen_x] = number;
                 }
             }
         }
     }
 
     /// タイル単位でBG1走査線を高速描画する。
-    fn draw_bg_scanline(&self, video: &Video, width: u32, y: u32, plane: usize, line: &mut [u32]) {
+    fn draw_bg_scanline(
+        &self,
+        video: &Video,
+        width: u32,
+        yi: i32,
+        h_adjust: i32,
+        plane: usize,
+        line: &mut [u32],
+    ) {
         let control = self.bytes[0x811];
         let tile_size = if control & 3 == 0 { 8usize } else { 16 };
         let tile_shift = if tile_size == 8 { 3usize } else { 4 };
@@ -213,12 +307,13 @@ impl SpriteBg {
         let scroll_x = u16::from_be_bytes([
             self.bytes[0x800 + scroll_base],
             self.bytes[0x801 + scroll_base],
-        ]) as usize;
+        ]) as i32;
         let scroll_y = u16::from_be_bytes([
             self.bytes[0x802 + scroll_base],
             self.bytes[0x803 + scroll_base],
-        ]) as usize;
-        let sy = (y as usize + scroll_y) & coord_mask;
+        ]) as i32;
+        let sy = (yi + scroll_y).rem_euclid(coord_mask as i32 + 1) as usize;
+        let sx_origin = (scroll_x - h_adjust).rem_euclid(coord_mask as i32 + 1) as usize;
         let plane_config = self.bytes[0x809];
         let bg0_map_selected = if plane == 0 {
             plane_config & 0x06 == 0x02
@@ -232,7 +327,7 @@ impl SpriteBg {
         let width = width as usize;
         let mut x = 0usize;
         while x < width {
-            let sx = (x + scroll_x) & coord_mask;
+            let sx = (x + sx_origin) & coord_mask;
             let tile_x = sx >> tile_shift;
             let start_local_x = sx & tile_mask;
             let span = (tile_size - start_local_x).min(width - x);
@@ -601,5 +696,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    /// Cynthia のスプライト番号優先 (BG_PriBuf)、CRTC位置補正 (BG_HAdjust/BG_VLINE)、768ドット無効化を検証する。
+    fn cynthia_sprite_number_priority_and_crtc_alignment_match_hardware() {
+        let mut video = Video::default();
+        video.write(0x202, 0x11);
+        video.write(0x203, 0x11);
+        video.write(0x204, 0x22);
+        video.write(0x205, 0x22);
+
+        let mut sprites = SpriteBg::default();
+        sprites.write(0x808, 2);
+        // Sprite 0: pri=1, color 1 at (0, 0)
+        sprites.write(1, 16);
+        sprites.write(3, 16);
+        sprites.write(5, 0);
+        sprites.write(7, 1);
+        // Sprite 10: pri=3 (higher pri vs BG, but larger sprite number!), color 2 at (0, 0)
+        let s10 = 10 * 8;
+        sprites.write(s10 + 1, 16);
+        sprites.write(s10 + 3, 16);
+        sprites.write(s10 + 5, 1);
+        sprites.write(s10 + 7, 3);
+        sprites.write(0x8000, 0x10); // pattern 0 -> palette 1
+        sprites.write(0x8080, 0x20); // pattern 1 -> palette 2
+
+        let mut line = [0u32; 32];
+        sprites.render_scanline(&video, 32, 0, &mut line);
+        assert_eq!(
+            line[0], 0x1_1111,
+            "lower sprite number wins over higher sprite priority"
+        );
+
+        // CRTC h_start=18, BG_HDisp=23 -> BG_HAdjust = (23 - (18 + 4)) * 8 = +8px
+        sprites.write(0x80d, 23);
+        sprites.write(0x80f, 40);
+        sprites.write(0x811, 0x10);
+        sprites.render_scanline_aligned(&video, 18, 40, 0x11, true, 32, 0, &mut line);
+        assert_eq!(line[0], 0);
+        assert_eq!(line[8], 0x1_1111);
+
+        // $EB0811 bit 1 (768ドットモード) が立つとスプライト表示は無効化される。
+        sprites.write(0x811, 0x12);
+        assert!(!sprites.display_enabled());
     }
 }

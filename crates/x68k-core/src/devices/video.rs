@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::color;
+
 use super::gvram::GraphicVram;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,6 +144,24 @@ impl Video {
     ) {
         let palette = &self.palette_cache;
         match self.registers[1] & 3 {
+            0 if self.registers[1] & 4 != 0 => {
+                // 1024x1024 16色モード (VCReg0 bit 2): 1面の1024x1024領域として4象限を合成する。
+                if self.registers[5] & 0x10 == 0 {
+                    return;
+                }
+                let sx_base = usize::from(scroll[0][0]);
+                let py = (y + u32::from(scroll[0][1])) & 1023;
+                let row = vram.row(py & 511);
+                let byte_off = usize::from(py & 512 != 0);
+                for (x, dst) in line.iter_mut().enumerate() {
+                    let px = (x + sx_base) & 1023;
+                    let byte = row[(px & 511) * 2 + byte_off];
+                    let index = if px & 512 != 0 { byte >> 4 } else { byte & 0x0f };
+                    if index != 0 {
+                        *dst = palette[usize::from(index)];
+                    }
+                }
+            }
             0 => {
                 // 16色モード: 有効プレーンを背面から前面へ順に上書きする。
                 let enable = self.registers[5];
@@ -247,9 +267,14 @@ impl Video {
         priority.min(2)
     }
 
-    /// 半透明特殊合成が現在有効かを返す。
+    /// 半透明特殊合成が現在有効かを返す (HP / GT / GG いずれか有効)。
     pub(crate) fn half_transparency_enabled(&self) -> bool {
-        self.registers[4] & 0x5d == 0x1c
+        self.registers[4] & 0x5c == 0x1c
+    }
+
+    /// グラフィック面同士の半透明合成 (GG: VCReg2[0] = 0x1e) が有効かを返す。
+    pub(crate) fn graphics_to_graphics_translucent(&self) -> bool {
+        self.registers[4] & 0x1e == 0x1e
     }
 
     /// 特殊優先順位合成が現在有効かを返す。
@@ -270,7 +295,24 @@ impl Video {
         x: u32,
         y: u32,
     ) -> Option<(u16, bool)> {
-        let mut colour = 0;
+        if self.registers[1] & 4 != 0 {
+            if self.registers[5] & 0x10 == 0 {
+                return None;
+            }
+            let px = (x + u32::from(scroll[0][0])) & 1023;
+            let py = (y + u32::from(scroll[0][1])) & 1023;
+            let (low, high) = vram.word(px & 511, py & 511);
+            let byte = if py & 512 != 0 { high } else { low };
+            let index = if px & 512 != 0 { byte >> 4 } else { byte & 0x0f };
+            return (index != 0).then(|| {
+                let special = self.special_pixel(u16::from(index));
+                let pal_idx = if special { index & !1 } else { index };
+                (self.palette(usize::from(pal_idx)), special)
+            });
+        }
+        let gg = self.graphics_to_graphics_translucent();
+        let mut colour = 0u8;
+        let mut under = 0u8;
         for rank in (0..4).rev() {
             if self.registers[5] & (1 << rank) == 0 {
                 continue;
@@ -286,13 +328,19 @@ impl Video {
                 _ => high >> 4,
             };
             if index != 0 {
+                under = colour;
                 colour = index;
             }
         }
         (colour != 0).then(|| {
             let special = self.special_pixel(u16::from(colour));
             let index = if special { colour & !1 } else { colour };
-            (self.palette(usize::from(index)), special)
+            let top = self.palette(usize::from(index));
+            if gg && special && under != 0 {
+                (color::blend_half(top, self.palette(usize::from(under))), false)
+            } else {
+                (top, special)
+            }
         })
     }
 
@@ -304,7 +352,9 @@ impl Video {
         x: u32,
         y: u32,
     ) -> Option<(u16, bool)> {
-        let mut colour = 0;
+        let gg = self.graphics_to_graphics_translucent();
+        let mut colour = 0u8;
+        let mut under = 0u8;
         let page0_priority = self.registers[3] & 3;
         let page1_priority = (self.registers[3] >> 4) & 3;
         let order = if page0_priority <= page1_priority {
@@ -332,13 +382,19 @@ impl Video {
             };
             let index = (low & 0x0f) | (high & 0xf0);
             if index != 0 {
+                under = colour;
                 colour = index;
             }
         }
         (colour != 0).then(|| {
             let special = self.special_pixel(u16::from(colour));
             let index = if special { colour & !1 } else { colour };
-            (self.palette(usize::from(index)), special)
+            let top = self.palette(usize::from(index));
+            if gg && special && under != 0 {
+                (color::blend_half(top, self.palette(usize::from(under))), false)
+            } else {
+                (top, special)
+            }
         })
     }
 
@@ -438,6 +494,45 @@ mod tests {
         assert_eq!(
             video.graphic_pixel_with_attributes(&vram, [[0; 2]; 4], 0, 0),
             Some((0x1235, false))
+        );
+    }
+
+    #[test]
+    /// 1024x1024 16色モード (VCReg0 bit 2) の4象限読み出しと GG 半透明合成を検証する。
+    fn mode_1024_16_colours_and_gg_translucency() {
+        let mut video = Video::default();
+        let mut vram = GraphicVram::default();
+        video.write(0x401, 0x04); // 1024x1024 16色
+        video.write(0x601, 0x10); // 1024モード表示ON
+        video.write(2, 0x07);
+        video.write(3, 0xc0); // pal 1 = red
+        video.write(4, 0x00);
+        video.write(5, 0x3e); // pal 2 = blue
+        // 象限0 (x=0,y=0) に pal 1、象限3 (x=512,y=512) に pal 2 を書く (memory_mode=4 -> 1024x1024)
+        vram.write(1, 1, 4);
+        vram.write(0x10_0401, 2, 4);
+
+        let mut line = [0u16; 2];
+        video.overlay_graphics_scanline(&vram, [[0, 0]; 4], 0, &mut line);
+        assert_eq!(line[0], 0x07c0);
+        video.overlay_graphics_scanline(&vram, [[512, 512], [0, 0], [0, 0], [0, 0]], 0, &mut line);
+        assert_eq!(line[0], 0x003e);
+
+        // GG 半透明 (VCReg2[0] = 0x1e) で前面グラフィックの奇数パレットが背面グラフィックと平均合成される。
+        video.write(0x401, 0x00); // 512x512 16色
+        video.write(0x501, 0xe4); // plane 0 > plane 1
+        video.write(0x600, 0x1e); // EXON | HP | BP | GG
+        video.write(0x601, 0x03); // rank 0 & rank 1 ON
+        video.write(4, 0x07);
+        video.write(5, 0xc0); // pal 2 = red (odd index 3 -> pal 2)
+        video.write(8, 0x00);
+        video.write(9, 0x3e); // pal 4 = blue
+        let mut vram2 = GraphicVram::default();
+        vram2.write(1, 3, 0); // plane 0 = index 3 (special!)
+        vram2.write(0x08_0001, 4, 0); // plane 1 = index 4 (under)
+        assert_eq!(
+            video.graphic_pixel_with_attributes(&vram2, [[0; 2]; 4], 0, 0),
+            Some((color::blend_half(0x07c0, 0x003e), false))
         );
     }
 }

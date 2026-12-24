@@ -730,7 +730,15 @@ impl Bus {
         } else {
             u32::MAX
         };
+        let adpcm = if self.devices.dma.channel_active(3) {
+            self.devices
+                .audio
+                .cycles_until_next_adpcm_dreq(self.clock_hz)
+        } else {
+            u32::MAX
+        };
         display
+            .min(adpcm)
             .min(
                 self.devices
                     .mfp

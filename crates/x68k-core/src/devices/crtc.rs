@@ -165,6 +165,24 @@ impl Crtc {
         self.regs[0x28]
     }
 
+    /// CRTC R02 (水平表示開始位置) を返す。Cynthia スプライト/BG 水平位置補正に使用する。
+    #[inline]
+    pub(crate) fn h_start(&self) -> u16 {
+        self.h_start
+    }
+
+    /// CRTC R06 (垂直表示開始位置) を返す。Cynthia スプライト/BG 垂直位置補正に使用する。
+    #[inline]
+    pub(crate) fn v_start(&self) -> u16 {
+        self.v_start
+    }
+
+    /// CRTC R20 下位バイト ($E80029: 水平/垂直解像度・31kHzフラグ) を返す。
+    #[inline]
+    pub(crate) fn mode_low(&self) -> u8 {
+        self.regs[0x29]
+    }
+
     /// CRTC R21の同時アクセス／マスク設定を通してテキストVRAMへ書く。
     pub(crate) fn write_tvram(&self, offset: u32, value: u8, tvram: &mut [u8]) {
         let offset = (offset as usize) & 0x7_ffff;

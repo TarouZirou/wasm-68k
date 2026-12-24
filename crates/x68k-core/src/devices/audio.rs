@@ -16,6 +16,7 @@ struct Msm6258 {
     step: i32,
     encoded: VecDeque<u8>,
     data_latch: u8,
+    /// 0 = ラッチ空（次バイトをencodedから取得）, 1 = ラッチ下位ニブル未処理, 4 = ラッチ上位ニブル未処理。
     nibble_shift: u8,
     current: i16,
     phase: f64,
@@ -23,6 +24,15 @@ struct Msm6258 {
     pan: u8,
     dma_phase: u64,
     dma_requests: u32,
+    /// 線形補間用の直前デコード値とアナログLPF・DC除去状態（save state対象外）。
+    #[serde(skip, default)]
+    prev_sample: i16,
+    #[serde(skip, default)]
+    lpf_state: f32,
+    #[serde(skip, default)]
+    dc_prev_in: f32,
+    #[serde(skip, default)]
+    dc_prev_out: f32,
     #[serde(skip, default)]
     data_writes: u64,
     #[serde(skip, default)]
@@ -48,6 +58,10 @@ impl Default for Msm6258 {
             pan: 0x0b,
             dma_phase: 0,
             dma_requests: 0,
+            prev_sample: 0,
+            lpf_state: 0.0,
+            dc_prev_in: 0.0,
+            dc_prev_out: 0.0,
             data_writes: 0,
             play_starts: 0,
             dma_transfers: 0,
@@ -62,6 +76,11 @@ impl Msm6258 {
             1 if value & 1 != 0 => {
                 self.playing = false;
                 self.current = 0;
+                self.prev_sample = 0;
+                self.lpf_state = 0.0;
+                self.dc_prev_in = 0.0;
+                self.dc_prev_out = 0.0;
+                self.nibble_shift = 0;
                 self.encoded.clear();
             }
             1 if value & 2 != 0 => {
@@ -70,24 +89,38 @@ impl Msm6258 {
                     self.predictor = -2;
                     self.step = 0;
                     self.current = 0;
-                    self.nibble_shift = 0;
+                    self.prev_sample = 0;
+                    self.lpf_state = 0.0;
+                    self.dc_prev_in = 0.0;
+                    self.dc_prev_out = 0.0;
+                    self.encoded.clear();
                     self.play_starts = self.play_starts.wrapping_add(1);
+                } else {
+                    // 再生中のPLAY再発行（ポップレスADPCMドライバの効果音切替など）では
+                    // 旧DMAの残留バイトを破棄し、新しい効果音が遅延なく鳴るようにする。
+                    self.encoded.clear();
+                    self.nibble_shift = 0;
+                    self.dma_requests = 0;
+                    self.prev_sample = self.current;
                 }
             }
             1 => {
-                // PLAY bitを落とす書込みも停止命令になる。STOPだけを扱うと、
-                // Human68kのdriverがDMA終了後に無音化できず直流値を出し続ける。
+                // PLAY bitを落とす書込みも停止命令になる。
                 self.playing = false;
                 self.current = 0;
+                self.prev_sample = 0;
+                self.lpf_state = 0.0;
+                self.dc_prev_in = 0.0;
+                self.dc_prev_out = 0.0;
+                self.nibble_shift = 0;
                 self.encoded.clear();
             }
             3 => {
                 self.data_writes = self.data_writes.wrapping_add(1);
                 if self.playing {
-                    // DMAはVCLK 2回につき1byteを供給する。PCM生成はhostの
-                    // sample block単位なので、同じCPU slice内の複数byteをFIFOで
-                    // 保持する。無音実行が長く続いてもhost memoryを増やさない。
-                    const MAX_BUFFERED_BYTES: usize = 256;
+                    // 実機MSM6258はFIFOを持たずDREQ毎に1byte受け取る。
+                    // 複数byteを一括供給するテスト経路のみ最小限のバッファで受け入れる。
+                    const MAX_BUFFERED_BYTES: usize = 64;
                     if self.encoded.len() == MAX_BUFFERED_BYTES {
                         self.encoded.pop_front();
                     }
@@ -97,7 +130,7 @@ impl Msm6258 {
                     // 1byteだけである。PLAY直後の最初の2sampleに使用する。
                     self.encoded.clear();
                     self.data_latch = value;
-                    self.nibble_shift = 0;
+                    self.nibble_shift = 1;
                 }
             }
             _ => {}
@@ -148,38 +181,66 @@ impl Msm6258 {
             7812.5,
             10416.666_666_666_666,
             15625.0,
-            15625.0,
+            10416.666_666_666_666,
             3906.25,
             5208.333_333_333_333,
             7812.5,
-            7812.5,
+            5208.333_333_333_333,
         ];
         if !self.playing {
             return (0.0, 0.0);
         }
-        self.phase += RATES[usize::from(self.clock_select & 7)] / f64::from(sample_rate);
+        let adpcm_rate = RATES[usize::from(self.clock_select & 7)];
+        self.phase += adpcm_rate / f64::from(sample_rate.max(1));
         while self.phase >= 1.0 {
             self.phase -= 1.0;
-            if self.nibble_shift == 0
-                && let Some(data) = self.encoded.pop_front()
-            {
-                self.data_latch = data;
+            self.prev_sample = self.current;
+            match self.nibble_shift {
+                1 => {
+                    let nibble = self.data_latch & 0x0f;
+                    self.current = self.decode(nibble);
+                    self.nibble_shift = 4;
+                }
+                4 => {
+                    let nibble = (self.data_latch >> 4) & 0x0f;
+                    self.current = self.decode(nibble);
+                    self.nibble_shift = 0;
+                }
+                _ => {
+                    // データ未供給（DMA停止中）は直前バイトを再デコードしない。
+                    // 再デコードすると 0x88 無音ランピング後に予測値が -2048 へ張り付き、
+                    // 次の効果音がすべて歪む原因になる。
+                    if let Some(data) = self.encoded.pop_front() {
+                        self.data_latch = data;
+                        let nibble = data & 0x0f;
+                        self.current = self.decode(nibble);
+                        self.nibble_shift = 4;
+                    }
+                }
             }
-            let nibble = (self.data_latch >> self.nibble_shift) & 0x0f;
-            self.current = self.decode(nibble);
-            self.nibble_shift ^= 4;
         }
-        let sample = f32::from(self.current) / 32768.0;
+        // 線形補間 + 実機アナログ出力段相当のLPF・DCカットを通して折り返しノイズとDCオフセットを抑える。
+        let frac = self.phase as f32;
+        let interp =
+            f32::from(self.prev_sample) + (f32::from(self.current) - f32::from(self.prev_sample)) * frac;
+        let raw = interp / 32768.0;
+        // 1次LPF（カットオフ ~0.42 * ADPCMナイキスト、48kHz時 alpha ≒ 0.55）
+        let lpf_alpha = ((adpcm_rate as f32 * 1.7) / (sample_rate.max(1) as f32)).clamp(0.15, 0.85);
+        self.lpf_state += lpf_alpha * (raw - self.lpf_state);
+        // 緩やかなDCブロッカ（fc ≒ 7.6Hz @ 48kHz: 可聴帯域を維持しつつ無音待機時の残留DCを除去）
+        let dc_out = self.lpf_state - self.dc_prev_in + 0.999 * self.dc_prev_out;
+        self.dc_prev_in = self.lpf_state;
+        self.dc_prev_out = dc_out;
         (
-            if self.pan & 1 == 0 { sample } else { 0.0 },
-            if self.pan & 2 == 0 { sample } else { 0.0 },
+            if self.pan & 1 == 0 { dc_out } else { 0.0 },
+            if self.pan & 2 == 0 { dc_out } else { 0.0 },
         )
     }
 
     /// CPU経過クロックからADPCMの1byte DREQパルス数を生成する。
     fn tick_dma(&mut self, cycles: u32, cpu_clock: u32) {
         const CHIP_CLOCKS: [u64; 2] = [8_000_000, 4_000_000];
-        const DIVIDERS: [u64; 4] = [1024, 768, 512, 512];
+        const DIVIDERS: [u64; 4] = [1024, 768, 512, 768];
         let chip_clock = CHIP_CLOCKS[usize::from((self.clock_select >> 2) & 1)];
         let divider = DIVIDERS[usize::from(self.clock_select & 3)];
         // 1byteはlow/highの2 VCLKを消費する。未使用パルスは保持せず、次の
@@ -190,6 +251,17 @@ impl Msm6258 {
             .saturating_add(u64::from(cycles) * chip_clock);
         self.dma_requests = (total / threshold).min(u64::from(u32::MAX)) as u32;
         self.dma_phase = total % threshold;
+    }
+
+    /// 次のADPCM 1byte DREQが発生するまでの残りCPUクロック数を返す。
+    fn cycles_until_next_dma(&self, cpu_clock: u32) -> u32 {
+        const CHIP_CLOCKS: [u64; 2] = [8_000_000, 4_000_000];
+        const DIVIDERS: [u64; 4] = [1024, 768, 512, 768];
+        let chip_clock = CHIP_CLOCKS[usize::from((self.clock_select >> 2) & 1)];
+        let divider = DIVIDERS[usize::from(self.clock_select & 3)];
+        let threshold = u64::from(cpu_clock) * divider * 2;
+        let remaining = threshold.saturating_sub(self.dma_phase);
+        remaining.div_ceil(chip_clock).clamp(1, u64::from(u32::MAX)) as u32
     }
 
     /// 保留中のADPCM DREQを1パルス消費し、DMA転送可否を返す。
@@ -204,7 +276,7 @@ impl Msm6258 {
 
     /// クロック・分周設定を切り替え、旧周期の保留DREQを破棄する。
     fn set_clock_select(&mut self, value: u8) {
-        const DIVIDERS: [u64; 4] = [1024, 768, 512, 512];
+        const DIVIDERS: [u64; 4] = [1024, 768, 512, 768];
         let value = value & 7;
         if self.clock_select != value {
             let old_divider = DIVIDERS[usize::from(self.clock_select & 3)];
@@ -315,6 +387,11 @@ impl AudioSystem {
         self.msm6258.take_dma_request()
     }
 
+    /// 次のADPCM DREQ発生までのCPUクロック数を返す。
+    pub(crate) fn cycles_until_next_adpcm_dreq(&self, cpu_clock: u32) -> u32 {
+        self.msm6258.cycles_until_next_dma(cpu_clock)
+    }
+
     /// フレーム単位の音声サンプル収集を初期化する。
     pub(crate) fn begin_frame(
         &mut self,
@@ -347,8 +424,8 @@ impl AudioSystem {
         for frame in 0..frames {
             let adpcm = self.msm6258.sample(sample_rate);
             let offset = start + frame * 2;
-            output[offset] = (output[offset] + adpcm.0 * 0.5).clamp(-1.0, 1.0);
-            output[offset + 1] = (output[offset + 1] + adpcm.1 * 0.5).clamp(-1.0, 1.0);
+            output[offset] = soft_limit(output[offset] + adpcm.0 * 0.65);
+            output[offset + 1] = soft_limit(output[offset + 1] + adpcm.1 * 0.65);
         }
     }
 
@@ -397,6 +474,19 @@ impl AudioSystem {
         self.generate(count, self.frame.sample_rate, &mut output);
         self.frame.output = output;
         self.frame.generated_frames = target;
+    }
+}
+
+/// 0.90 以下の通常帯域はビット完全一致のまま通過させ、FM+ADPCM同時発音時のハードクリップだけを滑らかに抑える。
+#[inline]
+fn soft_limit(sample: f32) -> f32 {
+    const KNEE: f32 = 0.90;
+    const HEADROOM: f32 = 1.0 - KNEE;
+    let abs = sample.abs();
+    if abs <= KNEE {
+        sample
+    } else {
+        sample.signum() * (KNEE + HEADROOM * ((abs - KNEE) / HEADROOM).tanh())
     }
 }
 
@@ -644,6 +734,35 @@ mod tests {
         chip.tick_dma(1, 10_000_000);
         assert!(chip.take_dma_request());
         assert!(!chip.take_dma_request());
+    }
+
+    #[test]
+    /// 0x88無音ランプ後のDMA停止待機で予測値が-2048へ張り付かず、PLAY再発行で残留キューが掃けることを検証する。
+    fn msm6258_underrun_preserves_decoder_and_play_flushes_stale_queue() {
+        let mut chip = Msm6258::default();
+        chip.pan = 0;
+        chip.write(1, 0x02);
+        for _ in 0..26 {
+            chip.write(3, 0x88);
+        }
+        // 26バイト消費後さらに十分な無音サンプルを進めても、再デコードで -2048 へ張り付かない。
+        for _ in 0..4_800 {
+            let _ = chip.sample(48_000);
+        }
+        assert!(
+            chip.predictor > -200,
+            "predictor railed during idle underrun: {}",
+            chip.predictor
+        );
+        assert_eq!(chip.step, 0);
+
+        // 再生中の PLAY 再発行で旧キューが即座にフラッシュされる。
+        for _ in 0..10 {
+            chip.write(3, 0x77);
+        }
+        assert_eq!(chip.encoded.len(), 10);
+        chip.write(1, 0x02);
+        assert_eq!(chip.encoded.len(), 0);
     }
 
     #[test]
